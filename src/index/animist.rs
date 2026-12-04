@@ -6,7 +6,8 @@
 //! [`model_cache_dir`] on first use; custom entries point at files on disk)
 //! and remote OpenAI-compatible embedding servers. animist's `embed` is
 //! async while argosy's callers are sync (the CLI, tokio's blocking pool),
-//! so one process-global executor thread owns the runtime every call runs on.
+//! so one process-global executor thread owns the runtime every call runs
+//! on; remote requests fan out on it, a bounded number in flight per call.
 //!
 //! Every backend derives its model identity offline ([`ProviderSpec::model_id`]),
 //! so a serving process starts without touching the network; the index
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 
 use animist::provider::ProviderError;
+use animist::provider::bedrock::EmbeddingProtocol;
 use animist::provider::tract::{Pooling, Tract, TractConfig, TractModelConfig, TractRuntime};
 use animist::provider::{
     EmbeddingModel, EmbeddingProvider as AnimistBackend, EmbeddingRequest, EmbeddingResponse,
@@ -267,6 +269,25 @@ impl RemoteSpec {
             self.remote.model(),
             self.remote.dimensions()
         )
+    }
+
+    /// Texts per request: Bedrock's Titan dialect embeds one text per
+    /// `InvokeModel` call (animist loops over a batch serially), every other
+    /// backend takes the whole batch.
+    pub fn request_size(&self) -> usize {
+        match &self.remote {
+            RemoteEmbeddingConfig::Bedrock(remote)
+                if matches!(remote.client.embedding_protocol, EmbeddingProtocol::Titan) =>
+            {
+                1
+            }
+            _ => EMBED_BATCH,
+        }
+    }
+
+    /// Requests kept in flight per embed call.
+    pub fn concurrency(&self) -> usize {
+        self.remote.concurrency()
     }
 
     /// Builds the animist client as a job for the executor thread. This is
@@ -695,8 +716,12 @@ pub struct AnimistProvider {
     /// embed reports what the ONNX graph emits.
     dimensions: usize,
     learned_dimensions: AtomicUsize,
-    /// Tract runs in length-grouped sub-batches; remote servers take the whole batch.
+    /// Tract runs in length-grouped sub-batches, one request at a time; a
+    /// remote backend sends `request_size` texts per request with
+    /// `concurrency` requests in flight (see [`fan_out`]).
     local: bool,
+    request_size: usize,
+    concurrency: usize,
     /// Registry presets' built-in query instruction (BGE); takes precedence
     /// over `query_prefix`.
     query_instruction: Option<&'static str>,
@@ -797,6 +822,8 @@ impl AnimistProvider {
             dimensions,
             learned_dimensions: AtomicUsize::new(0),
             local: true,
+            request_size: TRACT_SUB_BATCH,
+            concurrency: 1,
             query_instruction,
             query_prefix: tract.query_prefix.clone(),
             document_prefix: tract.document_prefix.clone(),
@@ -813,6 +840,8 @@ impl AnimistProvider {
             dimensions: remote.dimensions(),
             learned_dimensions: AtomicUsize::new(0),
             local: false,
+            request_size: remote.request_size(),
+            concurrency: remote.concurrency(),
             query_instruction: None,
             query_prefix: remote.query_prefix.clone(),
             document_prefix: remote.document_prefix.clone(),
@@ -835,13 +864,46 @@ impl AnimistProvider {
             Some(prefix) => texts.iter().map(|text| format!("{prefix}{text}")).collect(),
             None => texts.to_vec(),
         };
+        if !self.local {
+            return self.embed_remote(&prepared);
+        }
         let mut vectors = Vec::with_capacity(prepared.len());
         for batch in prepared.chunks(EMBED_BATCH) {
-            if self.local {
-                vectors.extend(self.embed_grouped(batch)?);
-            } else {
-                vectors.extend(self.embed_batch(batch)?);
+            vectors.extend(self.embed_grouped(batch)?);
+        }
+        Ok(vectors)
+    }
+
+    /// Remote backends: `request_size` texts per request, up to
+    /// `concurrency` requests in flight, answers reassembled in input order.
+    fn embed_remote(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let requests = Arc::new(
+            texts
+                .chunks(self.request_size)
+                .map(|chunk| EmbeddingRequest::builder().input(chunk.to_vec()).build())
+                .collect::<Vec<_>>(),
+        );
+        let count = requests.len();
+        let run = {
+            let backend = self.backend.clone();
+            let model = self.model.clone();
+            move |index: usize| {
+                let backend = backend.clone();
+                let model = model.clone();
+                let requests = Arc::clone(&requests);
+                async move {
+                    backend
+                        .embed(&model, &requests[index])
+                        .await
+                        .map_err(|err| EmbedFailure::Provider(Box::new(err)))
+                }
             }
+        };
+        let job: Job<Vec<EmbeddingResponse>> = Box::pin(fan_out(count, self.concurrency, run));
+        let responses = run_job(job).map_err(embedding_failed)?;
+        let mut vectors = Vec::with_capacity(texts.len());
+        for (response, chunk) in responses.into_iter().zip(texts.chunks(self.request_size)) {
+            vectors.extend(self.finish(response, chunk.len())?);
         }
         Ok(vectors)
     }
@@ -862,8 +924,7 @@ impl AnimistProvider {
         Ok(vectors)
     }
 
-    /// One animist exchange: request, validate the count, normalize when the
-    /// backend does not, and learn a custom entry's width from the result.
+    /// One animist exchange, then [`finish`](Self::finish) on the response.
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let request = EmbeddingRequest::builder().input(texts.to_vec()).build();
         let backend = self.backend.clone();
@@ -874,14 +935,20 @@ impl AnimistProvider {
                 .await
                 .map_err(|err| EmbedFailure::Provider(Box::new(err)))
         });
-        let mut response = run_job(job).map_err(embedding_failed)?;
-        if response.embeddings.len() != texts.len() {
+        let response = run_job(job).map_err(embedding_failed)?;
+        self.finish(response, texts.len())
+    }
+
+    /// Checks the count, normalizes when the backend does not, and learns a
+    /// custom entry's width from the result.
+    fn finish(&self, mut response: EmbeddingResponse, expected: usize) -> Result<Vec<Vec<f32>>> {
+        if response.embeddings.len() != expected {
             return Err(IndexSnafu {
                 reason: format!(
                     "provider `{}` returned {} vectors for a batch of {} texts",
                     self.model_id,
                     response.embeddings.len(),
-                    texts.len()
+                    expected
                 ),
             }
             .build());
@@ -932,6 +999,59 @@ fn l2_normalize(vector: &mut [f32]) {
             *value /= norm;
         }
     }
+}
+
+/// Runs `run(index)` for every index in `0..count` with at most
+/// `concurrency` calls in flight, and returns the results in index order.
+/// The first failure — or a panicking call — cancels the calls still in
+/// flight: returning drops the `JoinSet`, which aborts its tasks.
+async fn fan_out<T, Fut, F>(
+    count: usize,
+    concurrency: usize,
+    run: F,
+) -> std::result::Result<Vec<T>, EmbedFailure>
+where
+    F: Fn(usize) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::result::Result<T, EmbedFailure>> + Send + 'static,
+    T: Send + 'static,
+{
+    let run = Arc::new(run);
+    let next = Arc::new(AtomicUsize::new(0));
+    let mut workers = tokio::task::JoinSet::new();
+    // A zero concurrency (only reachable from a programmatic config) still
+    // runs every call, one at a time.
+    for _ in 0..concurrency.max(1).min(count) {
+        let run = Arc::clone(&run);
+        let next = Arc::clone(&next);
+        workers.spawn(async move {
+            let mut done = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                done.push((index, run(index).await?));
+            }
+            Ok::<_, EmbedFailure>(done)
+        });
+    }
+    let mut results: Vec<Option<T>> = Vec::new();
+    results.resize_with(count, || None);
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(done)) => {
+                for (index, result) in done {
+                    results[index] = Some(result);
+                }
+            }
+            Ok(Err(failure)) => return Err(failure),
+            Err(_) => return Err(EmbedFailure::JobPanicked),
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| result.expect("every index ran to completion"))
+        .collect())
 }
 
 /// A [`ProviderSpec`] that defers construction — and the first-run ~90 MB
@@ -1033,14 +1153,16 @@ impl EmbeddingProvider for LazyAnimistProvider {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::time::Instant;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use animist::provider::ollama::OllamaConfig;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::RemoteProviderConfig;
+    use crate::config::{DEFAULT_REMOTE_CONCURRENCY, RemoteProviderConfig};
 
     /// Opt-in provider microbenchmark. Example:
     /// `ARGOSY_BENCH_DOCS=target/embedding-bench/mixed
@@ -1281,69 +1403,187 @@ mod tests {
         assert_eq!(preset.document_prefix, None);
     }
 
-    /// A loopback OpenAI-compatible `/embeddings` server that answers with
-    /// the `data` entries shuffled, recording every request body.
-    fn spawn_fake_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut bodies = Vec::with_capacity(requests);
-            for _ in 0..requests {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut bytes = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let header_end = loop {
-                    let read = stream.read(&mut chunk).unwrap();
-                    assert!(read > 0, "the client sent headers");
-                    bytes.extend_from_slice(&chunk[..read]);
-                    if let Some(position) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break position + 4;
+    /// What the fake server does with one request.
+    #[derive(Clone, Copy, Default)]
+    struct Reply {
+        /// Hold the response this long, so overlapping requests show up.
+        delay: Duration,
+        /// Answer `500` instead of embeddings.
+        fail: bool,
+    }
+
+    /// Request counts a fake server (or a recording `run`) observed.
+    #[derive(Default)]
+    struct InFlight {
+        current: AtomicUsize,
+        peak: AtomicUsize,
+        finished: AtomicUsize,
+    }
+
+    type FakeReply = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
+
+    /// A loopback OpenAI-compatible `/embeddings` server: one thread per
+    /// connection, each request answered per `reply(&body)` and recorded.
+    /// The `data` entries come back shuffled, every embedding `[n + 1, 1]`
+    /// for input `"t<n>"` (its position across requests), else
+    /// `[position + 1, 1]`; a client that hangs up early ends silently.
+    struct FakeServer {
+        base_url: String,
+        in_flight: Arc<InFlight>,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<Vec<Value>>>,
+    }
+
+    impl FakeServer {
+        fn start(reply: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let in_flight = Arc::new(InFlight::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let reply: FakeReply = Arc::new(reply);
+            let thread = {
+                let in_flight = Arc::clone(&in_flight);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    let bodies = Arc::new(Mutex::new(Vec::new()));
+                    let mut handlers = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let reply = Arc::clone(&reply);
+                                let in_flight = Arc::clone(&in_flight);
+                                let bodies = Arc::clone(&bodies);
+                                handlers.push(thread::spawn(move || {
+                                    serve(stream, reply, in_flight, bodies)
+                                }));
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(err) => panic!("fake server accept failed: {err}"),
+                        }
                     }
-                };
-                let head = String::from_utf8_lossy(&bytes[..header_end]).to_string();
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .expect("hyper sends Content-Length")
-                    .trim()
-                    .parse()
-                    .unwrap();
-                while bytes.len() < header_end + length {
-                    let read = stream.read(&mut chunk).unwrap();
-                    assert!(read > 0, "the client sent the body");
-                    bytes.extend_from_slice(&chunk[..read]);
-                }
-                let request: Value =
-                    serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
-                let inputs = request["input"].as_array().unwrap();
-                // Shuffled: the entries come back in reverse order, each
-                // tagged with its request position.
-                let data: Vec<Value> = inputs
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .map(|(index, _)| json!({"index": index, "embedding": [index as f64 + 1.0, 1.0]}))
-                    .collect();
-                let response = json!({
-                    "model": request["model"],
-                    "data": data,
-                    "usage": {"prompt_tokens": 3, "total_tokens": 3},
-                });
-                let body = response.to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                bodies.push(request);
+                    for handler in handlers {
+                        handler.join().unwrap();
+                    }
+                    Arc::try_unwrap(bodies)
+                        .expect("handlers are joined")
+                        .into_inner()
+                        .unwrap()
+                })
+            };
+            Self {
+                base_url: format!("http://{address}/v1"),
+                in_flight,
+                stop,
+                thread: Some(thread),
             }
-            bodies
-        });
-        (format!("http://{address}/v1"), handle)
+        }
+
+        /// The most requests handled at once.
+        fn peak(&self) -> usize {
+            self.in_flight.peak.load(Ordering::SeqCst)
+        }
+
+        /// Stops accepting and returns the recorded bodies in completion order.
+        fn stop(mut self) -> Vec<Value> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.thread.take().unwrap().join().unwrap()
+        }
+    }
+
+    fn serve(
+        mut stream: TcpStream,
+        reply: FakeReply,
+        in_flight: Arc<InFlight>,
+        bodies: Arc<Mutex<Vec<Value>>>,
+    ) {
+        stream.set_nonblocking(false).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let Ok(read) = stream.read(&mut chunk) else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(position) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let length = std::str::from_utf8(&bytes[..header_end])
+            .ok()
+            .and_then(|head| {
+                head.lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+            })
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        let Some(length) = length else {
+            return;
+        };
+        while bytes.len() < header_end + length {
+            let Ok(read) = stream.read(&mut chunk) else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let Ok(request) = serde_json::from_slice::<Value>(&bytes[header_end..header_end + length])
+        else {
+            return;
+        };
+        let Some(inputs) = request["input"].as_array() else {
+            return;
+        };
+        let Reply { delay, fail } = reply(&request);
+        let current = in_flight.current.fetch_add(1, Ordering::SeqCst) + 1;
+        in_flight.peak.fetch_max(current, Ordering::SeqCst);
+        thread::sleep(delay);
+        in_flight.current.fetch_sub(1, Ordering::SeqCst);
+        in_flight.finished.fetch_add(1, Ordering::SeqCst);
+        // Shuffled: the entries come back in reverse order, each tagged with
+        // its request position.
+        let data: Vec<Value> = inputs
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, input)| {
+                let n = input
+                    .as_str()
+                    .and_then(|text| text.strip_prefix('t'))
+                    .and_then(|n| n.parse::<f64>().ok())
+                    .unwrap_or(index as f64);
+                json!({"index": index, "embedding": [n + 1.0, 1.0]})
+            })
+            .collect();
+        let body = if fail {
+            "{\"error\":{\"message\":\"boom\"}}".to_string()
+        } else {
+            json!({
+                "model": request["model"],
+                "data": data,
+                "usage": {"prompt_tokens": 3, "total_tokens": 3},
+            })
+            .to_string()
+        };
+        let status = if fail {
+            "500 Internal Server Error"
+        } else {
+            "200 OK"
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.flush();
+        bodies.lock().unwrap().push(request);
     }
 
     fn ollama_config(base_url: String, dimensions: usize) -> RemoteEmbeddingConfig {
@@ -1354,14 +1594,28 @@ mod tests {
                 base_url,
                 catalog: None,
             },
+            concurrency: DEFAULT_REMOTE_CONCURRENCY,
         })
+    }
+
+    /// An ollama selection with a chosen in-flight bound.
+    fn ollama_config_concurrency(
+        base_url: String,
+        dimensions: usize,
+        concurrency: usize,
+    ) -> RemoteEmbeddingConfig {
+        let RemoteEmbeddingConfig::Ollama(mut remote) = ollama_config(base_url, dimensions) else {
+            unreachable!("ollama_config builds the ollama variant")
+        };
+        remote.concurrency = concurrency;
+        RemoteEmbeddingConfig::Ollama(remote)
     }
 
     #[test]
     fn remote_provider_prefixes_normalizes_and_restores_order() {
-        let (base_url, server) = spawn_fake_server(2);
+        let server = FakeServer::start(|_| Reply::default());
         let mut config = Config::default();
-        config.index.embedding.remote = Some(ollama_config(base_url, 2));
+        config.index.embedding.remote = Some(ollama_config(server.base_url.clone(), 2));
         config.index.embedding.query_prefix = Some("q: ".into());
         config.index.embedding.document_prefix = Some("d: ".into());
         config.validate().unwrap();
@@ -1397,7 +1651,7 @@ mod tests {
         assert_eq!(queries.len(), 1);
         assert_eq!(queries[0], vectors[0]);
 
-        let bodies = server.join().unwrap();
+        let bodies = server.stop();
         assert_eq!(bodies[0]["model"], "tiny");
         assert_eq!(bodies[0]["input"], json!(["d: one", "d: two", "d: three"]));
         assert!(
@@ -1410,16 +1664,200 @@ mod tests {
     #[test]
     fn remote_width_mismatch_is_an_embedding_error() {
         // The server answers width 2; the config pins 3.
-        let (base_url, server) = spawn_fake_server(1);
+        let server = FakeServer::start(|_| Reply::default());
         let mut config = Config::default();
-        config.index.embedding.remote = Some(ollama_config(base_url, 3));
+        config.index.embedding.remote = Some(ollama_config(server.base_url.clone(), 3));
         let spec = ProviderSpec::from_config(&config, None).unwrap();
         let provider = AnimistProvider::load(&spec).unwrap();
         let err = provider.embed(&["one".to_string()]).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("embedding model failed"), "{msg}");
         assert!(msg.to_lowercase().contains("dimension"), "{msg}");
-        drop(server.join());
+        drop(server.stop());
+    }
+
+    #[test]
+    fn remote_requests_fan_out_within_the_bound_and_keep_input_order() {
+        // 70 texts → three requests (32/32/6), answered quickest last so they
+        // complete out of order; two may overlap, never three.
+        let server = FakeServer::start(|body| {
+            let first = body["input"][0].as_str().unwrap();
+            let request = first.trim_start_matches('t').parse::<usize>().unwrap() / EMBED_BATCH;
+            Reply {
+                delay: Duration::from_millis(40) * (2 - request) as u32,
+                fail: false,
+            }
+        });
+        let mut config = Config::default();
+        config.index.embedding.remote =
+            Some(ollama_config_concurrency(server.base_url.clone(), 2, 2));
+        config.validate().unwrap();
+        let spec = ProviderSpec::from_config(&config, None).unwrap();
+        let provider = AnimistProvider::load(&spec).unwrap();
+        let texts: Vec<String> = (0..70).map(|n| format!("t{n}")).collect();
+        let vectors = provider.embed(&texts).unwrap();
+        assert_eq!(
+            server.peak(),
+            2,
+            "two requests overlap; a third never starts"
+        );
+        let mut lengths: Vec<usize> = server
+            .stop()
+            .into_iter()
+            .map(|body| body["input"].as_array().unwrap().len())
+            .collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths, vec![6, 32, 32], "one request per 32-text chunk");
+        assert_eq!(vectors.len(), 70);
+        for (n, vector) in vectors.iter().enumerate() {
+            // `[n + 1, 1]` normalized: each vector sits at its text's position.
+            let expected = (n as f32 + 1.0) / ((n as f32 + 1.0).powi(2) + 1.0).sqrt();
+            assert!(
+                (vector[0] - expected).abs() < 1e-6,
+                "position {n}: {vector:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_request_size_is_one_text_for_bedrock_titan_and_a_batch_elsewhere() {
+        let bedrock = |embedding_protocol| {
+            RemoteSpec::new(
+                RemoteEmbeddingConfig::Bedrock(RemoteProviderConfig {
+                    model: "m".into(),
+                    dimensions: 8,
+                    client: animist::provider::bedrock::BedrockConfig {
+                        embedding_protocol,
+                        ..Default::default()
+                    },
+                    concurrency: DEFAULT_REMOTE_CONCURRENCY,
+                }),
+                None,
+                None,
+            )
+        };
+        assert_eq!(bedrock(EmbeddingProtocol::Titan).request_size(), 1);
+        assert_eq!(
+            bedrock(EmbeddingProtocol::Cohere {
+                input_type: animist::provider::bedrock::CohereInputType::SearchDocument,
+            })
+            .request_size(),
+            EMBED_BATCH
+        );
+        let ollama = RemoteSpec::new(ollama_config("http://127.0.0.1:9/v1".into(), 8), None, None);
+        assert_eq!(ollama.request_size(), EMBED_BATCH);
+        assert_eq!(ollama.concurrency(), DEFAULT_REMOTE_CONCURRENCY);
+    }
+
+    /// A recording `run` for [`fan_out`], run through the executor: each
+    /// call counts itself in flight for `plan(index).delay`, then answers
+    /// `Ok(index)` — or `Err` when `plan(index).fail`.
+    type TrackedRun = Box<dyn Fn(usize) -> Job<usize> + Send + Sync>;
+
+    fn tracking_run(
+        plan: impl Fn(usize) -> Reply + Send + Sync + 'static,
+    ) -> (TrackedRun, Arc<InFlight>) {
+        let in_flight = Arc::new(InFlight::default());
+        let run = {
+            let in_flight = Arc::clone(&in_flight);
+            move |index| -> Job<usize> {
+                let reply = plan(index);
+                let in_flight = Arc::clone(&in_flight);
+                Box::pin(async move {
+                    let Reply { delay, fail } = reply;
+                    let current = in_flight.current.fetch_add(1, Ordering::SeqCst) + 1;
+                    in_flight.peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    in_flight.current.fetch_sub(1, Ordering::SeqCst);
+                    in_flight.finished.fetch_add(1, Ordering::SeqCst);
+                    if fail {
+                        Err(EmbedFailure::ExecutorStopped)
+                    } else {
+                        Ok(index)
+                    }
+                })
+            }
+        };
+        (Box::new(run), in_flight)
+    }
+
+    fn run_fan_out(
+        count: usize,
+        concurrency: usize,
+        run: TrackedRun,
+    ) -> std::result::Result<Vec<usize>, EmbedFailure> {
+        run_job(Box::pin(fan_out(count, concurrency, run)))
+    }
+
+    #[test]
+    fn fan_out_bounds_in_flight_work_and_restores_order() {
+        // Ten calls, three workers; earlier calls answer later, so results
+        // arrive out of order.
+        let (run, in_flight) = tracking_run(|index| Reply {
+            delay: Duration::from_millis(20) * (10 - index) as u32,
+            fail: false,
+        });
+        assert_eq!(
+            run_fan_out(10, 3, run).unwrap(),
+            (0..10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            in_flight.peak.load(Ordering::SeqCst),
+            3,
+            "reached, never exceeded"
+        );
+
+        // Fewer calls than workers, none at all, and a zero bound (which
+        // degrades to one worker) all work.
+        let (run, in_flight) = tracking_run(|_| Reply::default());
+        assert_eq!(run_fan_out(2, 8, run).unwrap(), vec![0, 1]);
+        assert_eq!(in_flight.peak.load(Ordering::SeqCst), 2);
+        assert!(
+            run_fan_out(0, 8, tracking_run(|_| Reply::default()).0)
+                .unwrap()
+                .is_empty()
+        );
+        let (run, in_flight) = tracking_run(|_| Reply::default());
+        assert_eq!(run_fan_out(3, 0, run).unwrap(), vec![0, 1, 2]);
+        assert_eq!(in_flight.peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fan_out_surfaces_the_first_failure_and_cancels_the_rest() {
+        // Call 0 fails at once; the others would take 2 s each.
+        let (run, in_flight) = tracking_run(|index| Reply {
+            delay: if index == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            },
+            fail: index == 0,
+        });
+        let failure = run_fan_out(10, 2, run).unwrap_err();
+        assert!(
+            matches!(failure, EmbedFailure::ExecutorStopped),
+            "{failure:?}"
+        );
+        // The other worker's call was aborted mid-flight: nothing else finished.
+        assert_eq!(in_flight.finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fan_out_reports_a_panicking_call_and_the_executor_keeps_serving() {
+        let run: TrackedRun = Box::new(|index| {
+            Box::pin(async move {
+                if index == 0 {
+                    panic!("worker panicked");
+                }
+                Ok(index)
+            })
+        });
+        let failure = run_fan_out(4, 2, run).unwrap_err();
+        assert!(matches!(failure, EmbedFailure::JobPanicked), "{failure:?}");
+        assert_eq!(
+            run_fan_out(3, 2, tracking_run(|_| Reply::default()).0).unwrap(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -1435,6 +1873,7 @@ mod tests {
                     region: Some("us-east-1".into()),
                     ..Default::default()
                 },
+                concurrency: DEFAULT_REMOTE_CONCURRENCY,
             }));
         config.validate().unwrap();
         let spec = ProviderSpec::from_config(&config, None).unwrap();
@@ -1466,6 +1905,7 @@ mod tests {
                     base_url: "http://127.0.0.1:9/v1".into(),
                     max_output_tokens: 8192,
                 },
+                concurrency: DEFAULT_REMOTE_CONCURRENCY,
             }));
         let spec = ProviderSpec::from_config(&config, None).unwrap();
         assert_eq!(spec.model_id(), "animist/synthetic/model:3");

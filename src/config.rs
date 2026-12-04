@@ -34,6 +34,8 @@
 //!         # remote { bedrock { model = "amazon.titan-embed-text-v2:0"  dimensions = 1024
 //!         #                client { region = "us-east-1"  profile = "work"
 //!         #                         embedding_protocol = "titan" } } }
+//!         # Remote requests kept in flight per embed call (default 8, min 1);
+//!         # lower it if the provider throttles: concurrency = 4
 //!         # Optional prefixes for custom or remote models (registry presets carry their own):
 //!         # query_prefix = "search_query: "
 //!         # document_prefix = "search_document: "
@@ -294,6 +296,25 @@ impl RemoteEmbeddingConfig {
             RemoteEmbeddingConfig::Bedrock(remote) => remote.dimensions,
         }
     }
+
+    /// Remote requests kept in flight per embed call.
+    pub fn concurrency(&self) -> usize {
+        match self {
+            RemoteEmbeddingConfig::LlamaCpp(remote) => remote.concurrency,
+            RemoteEmbeddingConfig::Ollama(remote) => remote.concurrency,
+            RemoteEmbeddingConfig::Omlx(remote) => remote.concurrency,
+            RemoteEmbeddingConfig::Synthetic(remote) => remote.concurrency,
+            RemoteEmbeddingConfig::Bedrock(remote) => remote.concurrency,
+        }
+    }
+}
+
+/// Default [`RemoteProviderConfig::concurrency`]: fast enough to hide
+/// per-request latency, modest enough not to trip hosted-API throttling.
+pub const DEFAULT_REMOTE_CONCURRENCY: usize = 8;
+
+fn default_remote_concurrency() -> usize {
+    DEFAULT_REMOTE_CONCURRENCY
 }
 
 /// Model selection for one remote provider plus the reused animist provider
@@ -313,6 +334,11 @@ pub struct RemoteProviderConfig<C> {
     /// The animist provider config (base URL, credentials, catalog), verbatim.
     #[serde(default)]
     pub client: C,
+    /// Requests kept in flight per embed call (at least 1). One request
+    /// carries a batch of texts, except Bedrock's Titan dialect, which sends
+    /// one text per request and relies on this for throughput.
+    #[serde(default = "default_remote_concurrency", deserialize_with = "flex_uint")]
+    pub concurrency: usize,
 }
 
 #[cfg(feature = "default-index")]
@@ -771,6 +797,14 @@ impl Config {
                     ),
                 })
             }
+            (None, Some(remote)) if remote.concurrency() == 0 => {
+                Err(crate::error::Error::Validation {
+                    reason: format!(
+                        "configuration: index.embedding.remote.{}.concurrency must be >= 1",
+                        remote.provider_name()
+                    ),
+                })
+            }
             (None, Some(_)) | (None, None) => Ok(()),
         }
     }
@@ -793,9 +827,17 @@ impl Config {
         TrustPolicy::from_caps(self.trust.clone())
     }
 
-    /// The configured embedding model's registry name (default included).
+    /// The configured embedding model's name: `index.model`, else the
+    /// remote backend's model, else the default registry preset.
     pub fn model_name(&self) -> &str {
-        self.index.model.as_deref().unwrap_or("all-minilm-l6-v2")
+        if let Some(model) = &self.index.model {
+            return model;
+        }
+        #[cfg(feature = "default-index")]
+        if let Some(remote) = &self.index.embedding.remote {
+            return remote.model();
+        }
+        "all-minilm-l6-v2"
     }
 
     /// The configured embedding cache, with `~` expanded.
@@ -1143,6 +1185,38 @@ mod tests {
         );
         assert_eq!(config.embedding_backend(), "ollama");
         assert_eq!(Config::default().embedding_backend(), "local");
+        assert_eq!(remote.concurrency, DEFAULT_REMOTE_CONCURRENCY, "defaulted");
+        // `argosy config` names the model actually in use, remote included.
+        assert_eq!(config.model_name(), "nomic-embed-text");
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn remote_concurrency_parses_and_must_be_positive() {
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    remote { ollama { model = "m"  dimensions = 8  concurrency = 2u32 } }
+                }
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        assert_eq!(config.index.embedding.remote.unwrap().concurrency(), 2);
+
+        // Load validates, so a zero is refused with the setting's full path.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("argosy.bml"),
+            "index { embedding { remote { bedrock { model = \"m\"  dimensions = 8  concurrency = 0 } } } }",
+        );
+        let err = Config::load_from(Some(&tmp.path().join("argosy"))).unwrap_err();
+        assert!(
+            format!("{err}")
+                .contains("index.embedding.remote.amazon-bedrock.concurrency must be >= 1"),
+            "{err}"
+        );
     }
     #[cfg(feature = "default-index")]
     #[test]
@@ -1255,6 +1329,7 @@ mod tests {
             "amazon-bedrock"
         );
         assert_eq!(config.embedding_backend(), "amazon-bedrock");
+        assert_eq!(config.model_name(), "amazon.titan-embed-text-v2:0");
 
         // Cohere: the dialect is a struct variant, written as a nested block.
         let config = embedding_config(
@@ -1374,6 +1449,7 @@ mod tests {
             model: "nomic-embed-text".into(),
             dimensions: 768,
             client: Default::default(),
+            concurrency: DEFAULT_REMOTE_CONCURRENCY,
         }));
         let err = config.validate().unwrap_err();
         let msg = err.to_string();
@@ -1491,6 +1567,7 @@ mod tests {
                     api_key_env: Some("LLAMA_API_KEY".into()),
                     catalog: None,
                 },
+                concurrency: DEFAULT_REMOTE_CONCURRENCY,
             }));
         config.validate().unwrap();
         let debug = format!("{config:?}");

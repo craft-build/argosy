@@ -915,6 +915,7 @@ pub(super) fn cmd_index(out: &Output, config: &Config, args: &IndexArgs) -> Resu
             // machine-readable channel — and not in lexical mode.
             let provider = runtime_provider(config)?;
             note_model_load(out, &provider);
+            note_remote_backend(out, &provider);
             let mut index = Index::new(provider, store).with_chunk_config(config.chunk_config());
             let mut progress = IndexProgress::new(out);
             let report = index
@@ -1394,6 +1395,26 @@ fn runtime_provider(config: &Config) -> Result<RuntimeProvider> {
 fn note_model_load(out: &Output, provider: &RuntimeProvider) {
     if provider.loads_model() && !out.quiet {
         eprintln!("argosy: loading embedding model (first run downloads ~90 MB)…");
+    }
+}
+
+/// Names a remote backend before a build on stderr: the wait that follows is
+/// then network round trips, not a local model loading.
+#[cfg(feature = "default-index")]
+fn note_remote_backend(out: &Output, provider: &RuntimeProvider) {
+    use argosy::index::animist::ProviderSpec;
+    let RuntimeProvider::Embedding(lazy) = provider else {
+        return;
+    };
+    let ProviderSpec::Remote(remote) = lazy.spec() else {
+        return;
+    };
+    if !out.quiet && !out.json {
+        eprintln!(
+            "argosy: embedding via {} (remote, up to {} request(s) in flight)…",
+            remote.remote().provider_name(),
+            remote.concurrency()
+        );
     }
 }
 
