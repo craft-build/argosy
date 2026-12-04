@@ -437,8 +437,7 @@ async fn list_and_read_results_carry_sep2549_cache_hints() {
             .expect("server initializes");
         let _ = running.waiting().await;
     });
-    use rmcp::ServiceExt;
-    let client = ().serve(client_io).await.expect("initialize handshake");
+    let client = modern_client(client_io).await;
 
     let tools = client.list_tools(None).await.unwrap();
     assert_eq!(tools.ttl_ms, Some(3_600_000), "tools list: public, 1h");
@@ -612,8 +611,7 @@ async fn resource_templates_advertise_the_concept_uri_template() {
             .expect("server initializes");
         let _ = running.waiting().await;
     });
-    use rmcp::ServiceExt;
-    let client = ().serve(client_io).await.expect("initialize handshake");
+    let client = modern_client(client_io).await;
 
     let templates = client.list_resource_templates(None).await.unwrap();
     assert_eq!(

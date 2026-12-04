@@ -289,3 +289,24 @@ pub(crate) fn structured(result: &rmcp::model::CallToolResult) -> serde_json::Va
         .clone()
         .expect("structured output present")
 }
+
+/// Serves rmcp's minimal client over `io` as a protocol `2026-07-28` peer.
+///
+/// That revision replaced the `initialize` handshake with `server/discover`,
+/// and rmcp strips the SEP-2549 cache hints from results sent to a peer still
+/// on the handshake — so tests asserting `ttlMs`/`cacheScope` must connect
+/// this way, never through `ServiceExt::serve`.
+pub(crate) async fn modern_client(
+    io: tokio::io::DuplexStream,
+) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    use rmcp::{ClientLifecycleMode, ClientServiceExt};
+
+    ().serve_with_lifecycle(
+        io,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("discover handshake on 2026-07-28")
+}
