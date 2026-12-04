@@ -49,6 +49,63 @@ fn search_against_a_store_built_with_a_different_width_is_a_rebuild_hint() {
 }
 
 #[test]
+fn a_provider_with_a_learned_width_is_guarded_after_embedding() {
+    let (_local, _imported, ctx) = fixture();
+    // Custom ONNX entries report 0 until the first embed: the guard must
+    // compare the vector actually produced, not the static width.
+    let index = Index::new(
+        MockEmbedder::new().with_unknown_dimensions(),
+        MemStore::new().with_recorded_dimensions(64),
+    );
+    let err = index
+        .search(&ctx, &Query::unscoped("architecture", 10))
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("store holds 64-dim vectors"), "{msg}");
+    assert!(msg.contains("emits 128"), "{msg}");
+    assert!(msg.contains("argosy index build"), "{msg}");
+
+    let index = Index::new(
+        MockEmbedder::new().with_unknown_dimensions(),
+        MemStore::new().with_recorded_dimensions(128),
+    );
+    assert!(
+        index
+            .search(&ctx, &Query::unscoped("architecture", 10))
+            .is_ok()
+    );
+    let index = Index::new(
+        MockEmbedder::new().with_unknown_dimensions(),
+        MemStore::new(),
+    );
+    assert!(
+        index
+            .search(&ctx, &Query::unscoped("architecture", 10))
+            .is_ok()
+    );
+
+    // Names are validated before anything embeds: no model load for a typo.
+    let index = Index::new(
+        MockEmbedder::new().with_unknown_dimensions(),
+        MemStore::new(),
+    );
+    let query = Query {
+        text: "architecture".into(),
+        k: 10,
+        filter: Filter {
+            argosies: Some(vec!["no-such-argosy".into()]),
+            ..Filter::default()
+        },
+    };
+    let err = index.search(&ctx, &query).unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::UnknownArgosy { .. }),
+        "{err:#}"
+    );
+    assert_eq!(index.provider().query_embed_calls(), 0);
+}
+
+#[test]
 fn namespace_filter_scopes_search_to_the_selected_namespaces() {
     let (_local, _imported, ctx) = fixture();
     let mut index = fresh_index();

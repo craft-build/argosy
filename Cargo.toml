@@ -7,6 +7,11 @@ repository = "https://github.com/craft-build/argosy"
 license = "Apache-2.0"
 
 [dependencies]
+animist = { version = "0.9.0", default-features = false, features = [
+  "bedrock",
+  "tract",
+  "tract-metal",
+], optional = true }
 ast-grep-core = { version = "0.51", default-features = false, optional = true }
 barkml = "0.10"
 ast-grep-language = {
@@ -17,7 +22,6 @@ ast-grep-language = {
   ],
   optional = true
 }
-cfg-if = "1.0"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 hf-hub = {
@@ -30,7 +34,6 @@ hf-hub = {
   optional = true
 }
 ignore = { version = "0.4", optional = true }
-ndarray = "0.17"
 regex = {
   version = "1",
   default-features = false,
@@ -69,20 +72,14 @@ similar = { version = "3", features = ["inline", "unicode"], optional = true }
 snafu = "0.9"
 sqlite-vec = { version = "0.1", optional = true }
 tar = "0.4"
-tokenizers = {
-  version = "0.23",
-  default-features = false,
-  features = [
-    "fancy-regex",
-  ],
-  optional = true
-}
 tokio = {
   version = "1",
   default-features = false,
   features = [
     "io-util",
     "macros",
+    "net",
+    "rt",
     "rt-multi-thread",
     "sync",
     "time",
@@ -90,7 +87,6 @@ tokio = {
   optional = true
 }
 tracing = { version = "0.1", default-features = false, optional = true }
-tract = { version = "0.23", optional = true }
 tract-linalg = { version = "0.23", optional = true, features = [
     "multithread-mm"
 ]}
@@ -203,11 +199,11 @@ code-tools = [
   "dep:tree-sitter-zsh",
 ]
 default-index = [
+  "dep:animist",
   "dep:hf-hub",
   "dep:rusqlite",
   "dep:sqlite-vec",
-  "dep:tokenizers",
-  "dep:tract",
+  "dep:tokio",
   "dep:tract-linalg",
 ]
 mcp = ["dep:rmcp", "dep:tokio"]

@@ -286,6 +286,15 @@ invoke the same process through the `review` prompt without installing a
 subagent. Register the argosy MCP server with the harness to enable rule
 grounding and structured findings.
 
+## Configuration
+
+User configuration is BarkML under `$XDG_CONFIG_HOME/argosy/` (default
+`~/.config/argosy/`): the single file `argosy.bml` plus every `*.bml` in
+that directory, combined in sorted name order (a key set twice is an
+error, never a silent override). [`example.bml`](example.bml) documents
+every supported option with its default; `argosy config` prints the
+resolved configuration and `argosy config --json` prints it as JSON.
+
 ## Commands
 
 | Command | What it does |
@@ -296,7 +305,7 @@ grounding and structured findings.
 | `argosy update <name>` | Move one import's pin to what its tracked ref resolves to now — after showing the `skill/`/`styleguide/` diff and re-verifying integrity (`--dry-run` previews, `--yes` applies unattended, `--reference` follows another branch or tag). Update candidates and swap backups live under `<store>/.updates/`, where checkout discovery never enumerates them. |
 | `argosy remove <name>` | Delete one import's checkout (and its integrity stamp and pin). |
 | `argosy sync` | Bring the store in line with its pins: clone missing checkouts at their pinned commit, report drifted ones (`--from <lockfile>` adopts pins carried from another machine first). |
-| `argosy index build` / `status` / `query` / `eval` | Build/diff/search the hybrid index (BM25 + vectors) at `<state>/projects/<slug>/index.db`; with `index.search_mode = "lexical"` in the user config the model is never downloaded and search is BM25-only. `eval` scores a labeled dataset (recall@k, MRR) and exits 1 below its floors. |
+| `argosy index build` / `status` / `query` / `eval` | Build/diff/search the hybrid index (BM25 + vectors) at `<state>/projects/<slug>/index.db`; embeddings come from the local animist/tract backend by default (see [Embedding backends](#embedding-backends)) or a remote server configured in `index.embedding.remote`; with `index.search_mode = "lexical"` in the user config the model is never downloaded and search is BM25-only. `eval` scores a labeled dataset (recall@k, MRR) and exits 1 below its floors. |
 | `argosy package <src> <dest>` | Distributable copy (`--format tar.gz`), integrity sidecar, `memory/` always excluded. |
 | `argosy convert styleguide <yaml-dir>` | Import legacy YAML rule sets as styleguide concepts (additive, re-runnable). |
 | `argosy catalog` | Generate the global catalog of every project slot (markdown; `--json` for machine output, `--write` to `<state>/README.md`, `--redact-home` to rewrite home paths as `~`). |
@@ -327,6 +336,68 @@ project directory has disappeared is flagged stale. `--redact-home`
 prefixes as `~`. Coding agents can read the same document through MCP at
 `argosy://catalog`. The catalog file lives outside every bundle, so
 packaging never includes it.
+
+## Embedding backends
+
+The hybrid index embeds through [animist](https://github.com/craft-build/animist).
+By default that is the local in-process backend: `index.model` picks a
+registry preset (`all-minilm-l6-v2`, the default, or `bge-small-en-v1.5`),
+whose ONNX weights download once (~90 MB) into `$ARGOSY_EMBED_CACHE_DIR`
+or the platform cache dir and then run offline. `index.embedding.tract`
+is animist's `TractConfig` verbatim — `runtime = "auto" | "cpu" | "metal" |
+"cuda"`, plus custom `models` entries pointing at your own ONNX export and
+tokenizer:
+
+```bml
+index {
+    # A key of tract.models below; unset it when a remote server is configured.
+    model = "mine"
+    embedding {
+        tract {
+            runtime = "auto"
+            models_dir = "~/models"
+            models {
+                "mine" { onnx = "mine.onnx"  tokenizer = "tokenizer.json"
+                          pooling = "cls"  max_sequence_length = 256u32 }
+            }
+        }
+        # Optional prefixes for custom and remote models (registry presets carry their own):
+        # query_prefix = "search_query: "
+        # document_prefix = "search_document: "
+    }
+}
+```
+
+`index.embedding.remote` swaps the local backend for a remote server — an
+OpenAI-compatible `/embeddings` host (`ollama`, `llama_cpp` (also any
+generic `/v1` host with optional bearer auth), `omlx`, or `synthetic`) or
+AWS Bedrock (`bedrock`: Titan by default, Cohere through
+`client.embedding_protocol`; credentials come from the AWS default chain at
+load time, so set `client.region` unless the environment already provides
+one) — with the model id and its output width pinned in argosy
+(`dimensions`) and everything else reused from animist's provider config
+under `client`. Remote vectors are L2-normalized before they reach the
+index, and `index.model` must be unset when a remote server is configured:
+
+```bml
+index {
+    embedding {
+        remote {
+            ollama { model = "nomic-embed-text"  dimensions = 768
+                      client { base_url = "http://127.0.0.1:11434/v1" } }
+        }
+        query_prefix = "search_query: "
+    }
+}
+```
+
+Every backend records a model identity in the index (`animist/<repo>@animist-0.9`
+for presets, `animist-tract/<entry>@<hash>` for custom entries,
+`animist/<provider>/<model>:<dimensions>` for remote). Switching backend or
+model is an ordinary identity mismatch: `index status` reports it and the
+next `index build` performs one full rebuild. Integer fields argosy owns
+(`dimensions`) take plain literals; fields typed by animist inside custom
+`tract.models` entries need BarkML's suffix (`256u32`).
 
 ## Retrieval eval
 

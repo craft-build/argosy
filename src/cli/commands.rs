@@ -840,7 +840,7 @@ pub(super) fn cmd_index(out: &Output, config: &Config, args: &IndexArgs) -> Resu
             // record; a mismatch is the usual full-rebuild signal, not a
             // silent half-mode index.
             let expected_model = match config.index.search_mode {
-                argosy::config::SearchModeConfig::Hybrid => model_spec(config)?.model_id(),
+                argosy::config::SearchModeConfig::Hybrid => provider_spec(config)?.model_id(),
                 argosy::config::SearchModeConfig::Lexical => {
                     argosy::index::LEXICAL_ONLY_MODEL_ID.to_string()
                 }
@@ -1167,8 +1167,7 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
     eprintln!("argosy mcp: toolsets: {}", toolsets.names().join(", "));
     let default_k = config.index.mcp_default_k;
     let db_name = config.index_db_name().to_string();
-    let embed_cache = embed_cache_override(config);
-    let spec = model_spec(config)?;
+    let spec = provider_spec(config)?;
     let chunk_config = config.chunk_config();
     // Search mode is fixed for the process; hybrid loads lazily, lexical never.
     let search_mode = config.index.search_mode;
@@ -1183,8 +1182,8 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
         // The lazy provider keeps the open instant: the model loads only
         // when something actually needs embedding.
         let provider = match search_mode {
-            argosy::config::SearchModeConfig::Hybrid => RuntimeProvider::Hybrid(Box::new(
-                argosy::index::tract::LazyTractProvider::new(spec, embed_cache.clone())?,
+            argosy::config::SearchModeConfig::Hybrid => RuntimeProvider::Embedding(Box::new(
+                argosy::index::animist::LazyAnimistProvider::new(spec.clone()),
             )),
             argosy::config::SearchModeConfig::Lexical => {
                 RuntimeProvider::Lexical(argosy::index::LexicalOnlyProvider)
@@ -1311,40 +1310,33 @@ pub(super) fn build_filter(q: &QueryArgs) -> Filter {
     }
 }
 
-/// Resolves the configured embedding model, erroring with the known names on a typo.
+/// Resolves the configured embedding backend (local or remote), erroring
+/// with the known names on a typo.
 #[cfg(feature = "default-index")]
-fn model_spec(config: &Config) -> Result<argosy::index::tract::ModelSpec> {
-    let name = config.model_name();
-    argosy::index::tract::ModelSpec::from_name(name).ok_or_else(|| {
-        argosy::error::Error::Validation {
-            reason: format!(
-                "unknown embedding model `{name}` (known models: {})",
-                argosy::index::tract::ModelSpec::ALL
-                    .iter()
-                    .map(|spec| spec.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
-    })
+fn provider_spec(config: &Config) -> Result<argosy::index::animist::ProviderSpec> {
+    argosy::index::animist::ProviderSpec::from_config(config, embed_cache_override(config))
 }
 
 /// The configured search mode as one concrete provider type, so every
 /// index construction site names a single `Index<RuntimeProvider, _>`.
 ///
-/// Hybrid resolves the lazily loaded real model (boxed for size); lexical
-/// resolves the zero-model embedder, which never downloads anything.
+/// Hybrid resolves the lazily loaded configured backend (boxed for size);
+/// lexical resolves the zero-model embedder, which never downloads anything.
 #[cfg(feature = "default-index")]
 enum RuntimeProvider {
-    Hybrid(Box<argosy::index::tract::LazyTractProvider>),
+    Embedding(Box<argosy::index::animist::LazyAnimistProvider>),
     Lexical(argosy::index::LexicalOnlyProvider),
 }
 
 #[cfg(feature = "default-index")]
 impl RuntimeProvider {
-    /// True when the next reconcile/search may load or download the ~90 MB embedding model.
+    /// True when the next reconcile/search may load the embedding model
+    /// (a registry preset downloads ~90 MB on first run).
     fn loads_model(&self) -> bool {
-        matches!(self, Self::Hybrid(_))
+        match self {
+            Self::Embedding(provider) => provider.loads_model(),
+            Self::Lexical(_) => false,
+        }
     }
 }
 
@@ -1352,28 +1344,28 @@ impl RuntimeProvider {
 impl argosy::index::EmbeddingProvider for RuntimeProvider {
     fn model_id(&self) -> &str {
         match self {
-            Self::Hybrid(provider) => provider.model_id(),
+            Self::Embedding(provider) => provider.model_id(),
             Self::Lexical(provider) => provider.model_id(),
         }
     }
 
     fn dimensions(&self) -> usize {
         match self {
-            Self::Hybrid(provider) => provider.dimensions(),
+            Self::Embedding(provider) => provider.dimensions(),
             Self::Lexical(provider) => provider.dimensions(),
         }
     }
 
     fn embed(&self, texts: &[String]) -> argosy::error::Result<Vec<Vec<f32>>> {
         match self {
-            Self::Hybrid(provider) => provider.embed(texts),
+            Self::Embedding(provider) => provider.embed(texts),
             Self::Lexical(provider) => provider.embed(texts),
         }
     }
 
     fn embed_query(&self, texts: &[String]) -> argosy::error::Result<Vec<Vec<f32>>> {
         match self {
-            Self::Hybrid(provider) => provider.embed_query(texts),
+            Self::Embedding(provider) => provider.embed_query(texts),
             Self::Lexical(provider) => provider.embed_query(texts),
         }
     }
@@ -1384,24 +1376,37 @@ impl argosy::index::EmbeddingProvider for RuntimeProvider {
 #[cfg(feature = "default-index")]
 fn runtime_provider(config: &Config) -> Result<RuntimeProvider> {
     Ok(match config.index.search_mode {
-        argosy::config::SearchModeConfig::Hybrid => {
-            RuntimeProvider::Hybrid(Box::new(argosy::index::tract::LazyTractProvider::new(
-                model_spec(config)?,
+        argosy::config::SearchModeConfig::Hybrid => RuntimeProvider::Embedding(Box::new(
+            argosy::index::animist::LazyAnimistProvider::from_config(
+                config,
                 embed_cache_override(config),
-            )?))
-        }
+            )?,
+        )),
         argosy::config::SearchModeConfig::Lexical => {
             RuntimeProvider::Lexical(argosy::index::LexicalOnlyProvider)
         }
     })
 }
 
-/// Announces the model-load pause on stderr so it never reads as a hang.
+/// Announces the model-load pause on stderr so it never reads as a hang
+/// (only local models load; remote servers are contacted per request).
 #[cfg(feature = "default-index")]
 fn note_model_load(out: &Output, provider: &RuntimeProvider) {
     if provider.loads_model() && !out.quiet {
         eprintln!("argosy: loading embedding model (first run downloads ~90 MB)…");
     }
+}
+
+/// The embedding backend `config` selects, for `argosy config` output.
+#[cfg(feature = "default-index")]
+fn embedding_backend(config: &Config) -> &'static str {
+    config.embedding_backend()
+}
+
+/// Without the default index no embedding backend is compiled in.
+#[cfg(not(feature = "default-index"))]
+fn embedding_backend(_config: &Config) -> &'static str {
+    "<unavailable: built without default-index>"
 }
 
 /// Prints the resolved configuration (defaults merged with the user's
@@ -1438,8 +1443,9 @@ pub(super) fn cmd_config(out: &Output, _args: &ConfigArgs, config: &Config) -> R
             config.pull.default_global
         ));
         out.note(&format!(
-            "index: model={}, default_k={}, mcp_default_k={}",
+            "index: model={}, embedding={}, default_k={}, mcp_default_k={}",
             config.model_name(),
+            embedding_backend(config),
             config.index.default_k,
             config.index.mcp_default_k
         ));

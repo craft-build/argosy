@@ -82,7 +82,7 @@ jobs:
       matrix:
         mode: [hybrid, lexical]
     env:
-      # The pinned tract model revision (MODEL_REVISION in src/index/tract.rs);
+      # The pinned embedding model revision (MODEL_REVISION in src/index/animist.rs);
       # bump this key when it changes so the cache re-downloads.
       MODEL_REVISION: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
     steps:

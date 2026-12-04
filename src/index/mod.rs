@@ -17,19 +17,22 @@ pub use chunk::{Chunk, ChunkConfig};
 pub use eval::{EvalDataset, EvalQuery, EvalReport, QueryScore, ThresholdCheck, Thresholds};
 
 #[cfg(feature = "default-index")]
-pub mod sqlite;
+pub mod animist;
 #[cfg(feature = "default-index")]
-pub mod tract;
+pub mod sqlite;
 
 /// Produces embedding vectors for texts.
 pub trait EmbeddingProvider {
-    /// The model's stable identity, e.g. `"tract/all-MiniLM-L6-v2@tract-1"`.
+    /// The model's stable identity, e.g.
+    /// `"animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.9"`.
     ///
     /// Must change with the weights: vectors from different models are not
     /// comparable.
     fn model_id(&self) -> &str;
 
-    /// The vector dimensionality every [`EmbeddingProvider::embed`] call produces.
+    /// The vector dimensionality every [`EmbeddingProvider::embed`] call produces;
+    /// `0` when a backend only learns it from the first embedding (the
+    /// [`Index::search`] guard then checks the embedded vector's width).
     fn dimensions(&self) -> usize;
 
     /// Embeds every text in `texts`, returning exactly one vector per text, in order.
@@ -688,9 +691,6 @@ impl<P: EmbeddingProvider, S: VectorStore> Index<P, S> {
     /// Names in `filter.argosies` must be active in `context` — else
     /// [`crate::error::Error::UnknownArgosy`], never a silent empty.
     pub fn search(&self, context: &ProjectContext, query: &Query) -> Result<Vec<SearchHit>> {
-        if let Some(reason) = self.dimension_guard_reason() {
-            return IndexSnafu { reason }.fail();
-        }
         if let Some(argosies) = &query.filter.argosies {
             for name in argosies {
                 if context.argosy_named(name).is_none() {
@@ -719,6 +719,10 @@ impl<P: EmbeddingProvider, S: VectorStore> Index<P, S> {
             }
             .fail();
         }
+        // After embedding: a custom model's width is only known once it ran.
+        if let Some(reason) = self.dimension_guard_reason(vector.len()) {
+            return IndexSnafu { reason }.fail();
+        }
         // Cheap to over-fetch: vec0 already brute-forces every row and the
         // FTS5 leg has one LIMIT.
         let fetch = hybrid_fetch_k(query.k);
@@ -731,17 +735,24 @@ impl<P: EmbeddingProvider, S: VectorStore> Index<P, S> {
 
     /// The read-path half of a model switch: a search against a stale store
     /// must fail with a rebuild hint, never a backend shape error.
-    fn dimension_guard_reason(&self) -> Option<String> {
+    ///
+    /// `embedded` is the width of the vector just produced; providers that
+    /// report `0` from [`EmbeddingProvider::dimensions`] (custom models whose
+    /// width is learned on load) are checked against it.
+    fn dimension_guard_reason(&self, embedded: usize) -> Option<String> {
+        let emitted = match self.provider.dimensions() {
+            0 => embedded,
+            known => known,
+        };
         match self.store.recorded_dimensions() {
-            Some(recorded) if recorded != self.provider.dimensions() => Some(format!(
+            Some(recorded) if recorded != emitted => Some(format!(
                 "index was built with a different embedding model: store holds {recorded}-dim \
-                     vectors, provider `{}` emits {}; run `argosy index build` to rebuild",
-                self.provider.model_id(),
-                self.provider.dimensions()
+                     vectors, provider `{}` emits {emitted}; run `argosy index build` to rebuild",
+                self.provider.model_id()
             )),
             None if self.store_has_units() => Some(
                 "index dimensionality is unrecorded but the index holds vectors; \
-                 run `argosy index build` to rebuild"
+                     run `argosy index build` to rebuild"
                     .to_string(),
             ),
             _ => None,

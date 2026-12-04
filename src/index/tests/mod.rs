@@ -27,6 +27,9 @@ use crate::error::Error;
 pub(crate) struct MockEmbedder {
     model_id: String,
     dimension: usize,
+    /// `false` simulates a backend whose width is learned on load: it emits
+    /// `dimension`-wide vectors but reports `0` until then.
+    reports_dimensions: bool,
     embed_calls: Cell<usize>,
     query_embed_calls: Cell<usize>,
 }
@@ -41,9 +44,16 @@ impl MockEmbedder {
         Self {
             model_id: model_id.to_string(),
             dimension: 128,
+            reports_dimensions: true,
             embed_calls: Cell::new(0),
             query_embed_calls: Cell::new(0),
         }
+    }
+
+    /// Reports `0` from `dimensions()` (like a custom ONNX entry before load).
+    pub(crate) fn with_unknown_dimensions(mut self) -> Self {
+        self.reports_dimensions = false;
+        self
     }
 
     pub(crate) fn embed_calls(&self) -> usize {
@@ -61,7 +71,11 @@ impl EmbeddingProvider for MockEmbedder {
     }
 
     fn dimensions(&self) -> usize {
-        self.dimension
+        if self.reports_dimensions {
+            self.dimension
+        } else {
+            0
+        }
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {

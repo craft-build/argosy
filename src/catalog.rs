@@ -34,8 +34,11 @@ impl CatalogOptions {
     /// Derives options from loaded user configuration.
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self {
+            // Resolved from configuration alone: `status` and the catalog
+            // must never load a model or read credentials to learn the id.
             #[cfg(feature = "default-index")]
-            expected_model_id: crate::index::tract::ModelSpec::from_name(config.model_name())
+            expected_model_id: crate::index::animist::ProviderSpec::from_config(config, None)
+                .ok()
                 .map(|spec| spec.model_id()),
             #[cfg(not(feature = "default-index"))]
             expected_model_id: None,

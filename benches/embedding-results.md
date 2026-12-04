@@ -1,5 +1,9 @@
 # Tract embedding sweep — Apple M5 Max
 
+> Historical: measured against the in-house tract pipeline that the animist
+> backend replaced. See [README.md](README.md) for the current provider-level
+> benchmark.
+
 Tested with Rust 1.97.1, tract-onnx 0.23.8, the pinned
 `sentence-transformers/all-MiniLM-L6-v2` revision
 `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, and a cached model.

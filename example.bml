@@ -1,0 +1,207 @@
+# argosy user configuration — reference with every supported option.
+
+
+# argosy reads its configuration from `$XDG_CONFIG_HOME/argosy/` (default
+# `~/.config/argosy/`): the single file `argosy.bml`, plus every `*.bml`
+# inside that directory, combined in sorted name order. A key set in more
+# than one file is an error, never a silent override. Unknown keys are
+# errors too, so deleting a section (rather than commenting it out) is fine.
+
+
+# Copy this file to `~/.config/argosy/argosy.bml`; every active value below
+# is the built-in default, so the copy changes nothing until you edit it.
+# `argosy config` prints the resolved configuration; `argosy config --json`
+# prints it as JSON. CLI flags override config values.
+
+
+# Integers may be written plain (`768`); fields typed by animist inside
+# `index.embedding.tract.models` entries need a BarkML suffix (`256u32`).
+
+output {
+    # `-q` / `--quiet`: suppress non-error human output.
+    quiet = false
+    # `--json`: emit machine-readable JSON on stdout.
+    json = false
+}
+
+paths {
+    # Where the embedding model weights are cached. Same effect as
+    # $ARGOSY_EMBED_CACHE_DIR, which wins when both are set. Default:
+    # $XDG_CACHE_HOME/argosy/embeddings (or ~/.cache/argosy/embeddings).
+    # embed_cache_dir = "~/.cache/argosy-embeddings"
+
+    # File name of the derived index inside a project's state directory
+    # (<state>/projects/<slug>/). A plain file name; paths are rejected.
+    # index_db_name = "index.db"
+}
+
+pull {
+    # `argosy pull` installs into the user-wide global store instead of the
+    # project's own store (same as `--global`).
+    default_global = false
+}
+
+index {
+    # The embedding model for semantic indexing: a registry preset name
+    # (`all-minilm-l6-v2`, the ~90 MB default, or `bge-small-en-v1.5`) or a
+    # key of `embedding.tract.models` below. Changing it invalidates the
+    # index: the next `index build` performs a full rebuild. Must be unset
+    # when `embedding.remote` selects a remote server.
+    model = "all-minilm-l6-v2"
+
+    embedding {
+        # The local in-process backend: animist's TractConfig verbatim.
+        tract {
+            # Execution backend: "auto" picks Metal on Apple Silicon and
+            # CUDA where compiled in, else CPU; "cpu", "metal", or "cuda"
+            # force one (an unavailable one is an error).
+            runtime = "auto"
+
+            # Base directory for relative artifact paths in custom entries.
+            # A leading `~` expands to the home directory.
+            # models_dir = "~/models"
+
+            # Custom local models, keyed by the name `index.model` selects.
+            # Each entry needs an ONNX export with a `last_hidden_state`
+            # output and a Hugging Face `tokenizer.json`; `pooling` is
+            # "mean" (attention-masked mean) or "cls" (first token), and
+            # `normalize` L2-normalizes each vector. These fields are
+            # animist-typed: integer literals need their BarkML suffix.
+            # models {
+            #     "mine" {
+            #         onnx = "mine.onnx"            # relative to models_dir
+            #         tokenizer = "tokenizer.json"
+            #         max_sequence_length = 256u32  # truncate to this many tokens (default 512)
+            #         pooling = "cls"               # or "mean" (the default)
+            #         normalize = true
+            #     }
+            # }
+        }
+
+        # A remote embedding server replaces the local backend. Exactly one
+        # provider block: ollama, llama_cpp (also any generic /v1 host with
+        # optional bearer auth), omlx, synthetic, or bedrock (AWS).
+        # `dimensions` is the pinned output width every vector is validated
+        # against; `client` is animist's provider config for that server,
+        # with defaults shown. Secrets never belong here: `api_key` is read
+        # from the file but never printed or serialized; prefer `api_key_env`.
+        # remote {
+        #     ollama {
+        #         model = "nomic-embed-text"
+        #         dimensions = 768
+        #         client { base_url = "http://localhost:11434/v1" }
+        #     }
+        #     # llama_cpp { model = "bge-m3"  dimensions = 1024
+        #     #             client { base_url = "http://localhost:9931/v1"
+        #     #                       api_key_env = "LLAMA_API_KEY" } }
+        #     # omlx { model = "…"  dimensions = 1024
+        #     #        client { base_url = "http://localhost:8000/v1" } }
+        #     # synthetic { model = "…"  dimensions = 1024
+        #     #             client { api_key_env = "SYNTHETIC_API_KEY"
+        #     #                       base_url = "https://api.synthetic.new/openai/v1"
+        #     #                       max_output_tokens = 8192u32 } }
+        #     # AWS Bedrock InvokeModel: credentials come from the AWS default
+        #     # chain (env, shared config/credentials file, SSO, instance role)
+        #     # at load time; `region` must resolve from here or the environment.
+        #     # `embedding_protocol` is "titan" (default; amazon.titan-embed-*)
+        #     # or a Cohere block. animist-typed integers need their suffix.
+        #     # bedrock { model = "amazon.titan-embed-text-v2:0"  dimensions = 1024
+        #     #           client { region = "us-east-1"  profile = "work"
+        #     #                     embedding_protocol = "titan"  max_attempts = 3u32 } }
+        #     # bedrock { model = "cohere.embed-english-v3"  dimensions = 1024
+        #     #           client { region = "us-east-1"
+        #     #                     embedding_protocol { cohere { input_type = "search_document" } } } }
+        #     #           # Cohere's input_type applies to passages AND queries alike.
+        # }
+
+        # Text prepended to query-side / passage-side input for custom or
+        # remote models (e.g. "search_query: " / "search_document: " for
+        # asymmetric models). Registry presets carry their own instruction
+        # and ignore these.
+        # query_prefix = "search_query: "
+        # document_prefix = "search_document: "
+    }
+
+    # How `search` ranks: "hybrid" fuses BM25 with vector similarity;
+    # "lexical" is BM25-only and never downloads a model. Switching modes
+    # rebuilds the index.
+    search_mode = "hybrid"
+
+    # Default hit count for `argosy index query` (>= 1).
+    default_k = 5
+    # Default hit count for the MCP `search` / `search_rules` tools (>= 1).
+    mcp_default_k = 8
+    # Token budget for one embedded passage (1..=256, bounded by the default
+    # model's 256-token limit). Changing it re-chunks and re-embeds affected
+    # concepts on the next build.
+    chunk_max_tokens = 220
+}
+
+package {
+    # Default artifact format for `argosy package`: "dir" or "tar.gz".
+    format = "dir"
+    # Ship the `.argosy/` index cache inside artifacts.
+    include_index = false
+}
+
+catalog {
+    # Rewrite home-directory prefixes as `~` in `argosy catalog` output.
+    redact_home = false
+}
+
+code_tools {
+    # Let the MCP code tools resolve absolute paths outside the workspace
+    # the server was spawned in. Off by default: a confused or injected
+    # caller must not read (or, through `astgrep apply` / `conflicts
+    # resolve`, write) files outside the workspace.
+    allow_external_paths = false
+}
+
+mcp {
+    # Toolsets `argosy mcp` advertises: a comma-separated subset of
+    # `knowledge`, `review`, and `code`. Unset means every toolset this
+    # build compiled in. `--toolsets` overrides it.
+    # toolsets = "knowledge,review"
+}
+
+# Session-cache bounds for MCP project and review sessions (all >= 1).
+session {
+    # Idle TTL of a cached project session, in seconds; it reopens on use.
+    project_ttl_secs = 1800
+    # Maximum cached project sessions (least recently used are evicted).
+    project_max = 8
+    # Idle TTL of a cached review session, in seconds.
+    review_ttl_secs = 7200
+    # Maximum cached review sessions.
+    review_max = 16
+}
+
+# Per-import maximum OKF trust tier, keyed by manifest name. An import with
+# no entry is capped at "unverified". Tiers, weakest to strongest:
+# "unverified", "machine-confirmed" (a machine check passed), and
+# "human-reviewed" (a person vouched for the content).
+trust {
+    # "acme-shared" = "machine-confirmed"
+}
+
+# The optional Jev-compatible decision endpoint behind `ask`. When
+# disabled, decision-backed features degrade to retrieval only.
+decision {
+    enabled = false
+    # Endpoint family: "laya-serve" (local server, default endpoint
+    # http://127.0.0.1:8000 and key env LAYA_API_KEY) or "jev" (any other
+    # Jev-compatible endpoint; requires an explicit `endpoint`).
+    provider = "laya-serve"
+    # Base URL; unset uses the provider's default.
+    endpoint = "http://127.0.0.1:8000"
+    # Name of the environment variable holding the bearer token — never the
+    # secret itself. Unset uses the provider's default (>= 1 ms).
+    api_key_env = "LAYA_API_KEY"
+    # Per-request timeout in milliseconds.
+    timeout_ms = 3000
+    # Optional checkpoint/model passthrough honored by servers that support it.
+    # model = "english"
+    # Approximate input-token budget for one request; over-budget requests
+    # are trimmed before sending (a heuristic estimate, not a tokenizer).
+    max_input_tokens = 512
+}

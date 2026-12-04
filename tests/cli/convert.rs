@@ -171,7 +171,7 @@ fn convert_styleguide_without_project_argosy_fails() {
 /// without a manual `index build`.
 #[cfg(feature = "default-index")]
 #[test]
-#[ignore = "downloads the tract model weights (needs network on first run)"]
+#[ignore = "downloads the embedding model weights (needs network on first run)"]
 fn convert_import_reconciles_the_index() {
     let scratch = TempDir::new().unwrap();
     let (project, xdg) = fixture_project(&scratch);

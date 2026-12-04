@@ -15,8 +15,31 @@
 //!     default_global = false
 //! }
 //! index {
+//!     # Local registry preset (unchanged key); must be unset with `embedding.remote`.
 //!     model = "all-minilm-l6-v2"
-//!     search_mode = "hybrid"  // or "lexical": BM25-only, zero model download
+//!     embedding {
+//!         # animist TractConfig: runtime = auto | cpu | metal | cuda
+//!         tract { runtime = "auto" }
+//!         # Custom local ONNX entries, selected through `index.model = "mine"`
+//!         # (animist-typed integers need their suffix, e.g. `256u32`):
+//!         # tract { models_dir = "~/models"
+//!         #         models { "mine" { onnx = "m.onnx"  tokenizer = "tok.json"
+//!         #                              pooling = "cls"  max_sequence_length = 256u32 } } }
+//!         # A remote OpenAI-compatible `/embeddings` server replaces the local
+//!         # backend; plain integers are fine in argosy's own fields:
+//!         # remote { ollama { model = "nomic-embed-text"  dimensions = 768
+//!         #                  client { base_url = "http://127.0.0.1:11434/v1" } } }
+//!         # remote { llama_cpp { model = "bge-m3"  dimensions = 1024
+//!         #                  client { base_url = "http://host:9931/v1"  api_key_env = "LLAMA_API_KEY" } } }
+//!         # remote { bedrock { model = "amazon.titan-embed-text-v2:0"  dimensions = 1024
+//!         #                client { region = "us-east-1"  profile = "work"
+//!         #                         embedding_protocol = "titan" } } }
+//!         # Optional prefixes for custom or remote models (registry presets carry their own):
+//!         # query_prefix = "search_query: "
+//!         # document_prefix = "search_document: "
+//!     }
+//!     # "hybrid" or "lexical": BM25-only, zero model download
+//!     search_mode = "hybrid"
 //!     default_k = 5
 //!     mcp_default_k = 8
 //!     chunk_max_tokens = 220
@@ -87,7 +110,7 @@ use crate::error::{ConfigSnafu, Result};
 use crate::trust::{TrustPolicy, TrustTier};
 
 /// The user-level configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Default output behavior of the CLI.
@@ -144,15 +167,19 @@ pub struct PullConfig {
 }
 
 /// Defaults for indexing and search.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IndexConfig {
     /// The embedding model for semantic indexing, by registry name
-    /// (e.g. `"all-minilm-l6-v2"`).
+    /// (e.g. `"all-minilm-l6-v2"`) or by key of
+    /// [`EmbeddingConfig::tract`]'s custom `models`.
     ///
     /// Changing it invalidates existing indexes: the next `index build`
-    /// performs a full rebuild.
+    /// performs a full rebuild. Must be unset when
+    /// [`EmbeddingConfig::remote`] selects a remote server.
     pub model: Option<String>,
+    /// How passages and queries are embedded; see [`EmbeddingConfig`].
+    pub embedding: EmbeddingConfig,
     /// How `search` ranks; see [`SearchModeConfig`].
     pub search_mode: SearchModeConfig,
     /// Default hit count for `argosy index query`.
@@ -173,11 +200,128 @@ impl Default for IndexConfig {
     fn default() -> Self {
         Self {
             model: None,
+            embedding: EmbeddingConfig::default(),
             search_mode: SearchModeConfig::Hybrid,
             default_k: 5,
             mcp_default_k: 8,
             chunk_max_tokens: crate::index::chunk::DEFAULT_MAX_TOKENS,
         }
+    }
+}
+
+/// `index.embedding`: how passages and queries are embedded.
+///
+/// The local backend is the default; `remote` swaps it for an
+/// OpenAI-compatible `/embeddings` server. Both sides record a model identity
+/// in the index, so switching between them (or between remote models) is an
+/// ordinary identity-mismatch full rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmbeddingConfig {
+    /// The local in-process backend: animist's `TractConfig` verbatim
+    /// (`runtime`, `models_dir`, custom `models` entries).
+    ///
+    /// Integer fields inside custom entries are animist-typed, so BarkML
+    /// needs a suffix (`max_sequence_length = 256u32`).
+    #[cfg(feature = "default-index")]
+    pub tract: animist::provider::tract::TractConfig,
+    /// A remote embedding server; unset uses the local backend. Externally
+    /// tagged in BarkML: `remote { ollama { … } }`. Providers: `ollama`,
+    /// `llama_cpp`, `omlx`, `synthetic`, `bedrock`.
+    #[cfg(feature = "default-index")]
+    pub remote: Option<RemoteEmbeddingConfig>,
+    /// Text prepended to query-side input for custom or remote models
+    /// (e.g. `"search_query: "`); registry presets carry their own instruction.
+    pub query_prefix: Option<String>,
+    /// Text prepended to passages for custom or remote models
+    /// (e.g. `"search_document: "`); registry presets embed passages bare.
+    pub document_prefix: Option<String>,
+}
+
+/// `index.embedding.remote`: which embedding server to call — an
+/// OpenAI-compatible `/v1/embeddings` host or AWS Bedrock — wrapping the
+/// reused animist provider config (`client`) verbatim.
+#[cfg(feature = "default-index")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteEmbeddingConfig {
+    /// llama.cpp's server (also any generic `/v1/embeddings` host with
+    /// optional bearer auth); `client` is animist's `LlamaCppConfig`.
+    LlamaCpp(RemoteProviderConfig<animist::provider::llama_cpp::LlamaCppConfig>),
+    /// Ollama's OpenAI-compatible surface; `client` is animist's `OllamaConfig`.
+    Ollama(RemoteProviderConfig<animist::provider::ollama::OllamaConfig>),
+    /// oMLX with optional bearer auth; `client` is animist's `OmlxConfig`.
+    Omlx(RemoteProviderConfig<animist::provider::omlx::OmlxConfig>),
+    /// Synthetic's hosted API; `client` is animist's `SyntheticConfig`.
+    Synthetic(RemoteProviderConfig<animist::provider::synthetic::SyntheticConfig>),
+    /// AWS Bedrock `InvokeModel` embeddings (Titan by default, Cohere via
+    /// `client.embedding_protocol`); `client` is animist's `BedrockConfig`.
+    /// Credentials come from the AWS default chain at load time.
+    Bedrock(RemoteProviderConfig<animist::provider::bedrock::BedrockConfig>),
+}
+
+#[cfg(feature = "default-index")]
+impl RemoteEmbeddingConfig {
+    /// The provider's stable name, spelled as animist reports it.
+    pub fn provider_name(&self) -> &'static str {
+        match self {
+            RemoteEmbeddingConfig::LlamaCpp(_) => "llama-cpp",
+            RemoteEmbeddingConfig::Ollama(_) => "ollama",
+            RemoteEmbeddingConfig::Omlx(_) => "omlx",
+            RemoteEmbeddingConfig::Synthetic(_) => "synthetic",
+            RemoteEmbeddingConfig::Bedrock(_) => "amazon-bedrock",
+        }
+    }
+
+    /// The wire model id sent to the server.
+    pub fn model(&self) -> &str {
+        match self {
+            RemoteEmbeddingConfig::LlamaCpp(remote) => &remote.model,
+            RemoteEmbeddingConfig::Ollama(remote) => &remote.model,
+            RemoteEmbeddingConfig::Omlx(remote) => &remote.model,
+            RemoteEmbeddingConfig::Synthetic(remote) => &remote.model,
+            RemoteEmbeddingConfig::Bedrock(remote) => &remote.model,
+        }
+    }
+
+    /// The pinned output width every vector is validated against.
+    pub fn dimensions(&self) -> usize {
+        match self {
+            RemoteEmbeddingConfig::LlamaCpp(remote) => remote.dimensions,
+            RemoteEmbeddingConfig::Ollama(remote) => remote.dimensions,
+            RemoteEmbeddingConfig::Omlx(remote) => remote.dimensions,
+            RemoteEmbeddingConfig::Synthetic(remote) => remote.dimensions,
+            RemoteEmbeddingConfig::Bedrock(remote) => remote.dimensions,
+        }
+    }
+}
+
+/// Model selection for one remote provider plus the reused animist provider
+/// config under `client`.
+///
+/// `Debug` prints the model and width only: the client config may hold an
+/// `api_key`, which animist also keeps out of its own `Debug`/`Serialize`.
+#[cfg(feature = "default-index")]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteProviderConfig<C> {
+    /// The wire model id sent to the server.
+    pub model: String,
+    /// The pinned output width; the server's vectors are validated against it.
+    #[serde(deserialize_with = "flex_uint")]
+    pub dimensions: usize,
+    /// The animist provider config (base URL, credentials, catalog), verbatim.
+    #[serde(default)]
+    pub client: C,
+}
+
+#[cfg(feature = "default-index")]
+impl<C> std::fmt::Debug for RemoteProviderConfig<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteProviderConfig")
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .finish_non_exhaustive()
     }
 }
 
@@ -188,7 +332,9 @@ impl Default for IndexConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchModeConfig {
     /// Hybrid retrieval: BM25 fused with vector similarity; the default.
+    /// (`"Hybrid"` is accepted as a legacy alias of the documented `"hybrid"`.)
     #[default]
+    #[serde(rename = "hybrid", alias = "Hybrid")]
     Hybrid,
     /// Lexical-only retrieval: BM25 alone, no embedding model is ever
     /// downloaded.
@@ -510,20 +656,7 @@ impl Config {
             });
         }
         #[cfg(feature = "default-index")]
-        if let Some(model) = &self.index.model
-            && crate::index::tract::ModelSpec::from_name(model).is_none()
-        {
-            let known: Vec<&str> = crate::index::tract::ModelSpec::ALL
-                .iter()
-                .map(|spec| spec.name())
-                .collect();
-            return Err(crate::error::Error::Validation {
-                reason: format!(
-                    "configuration: unknown index.model `{model}` (known models: {})",
-                    known.join(", ")
-                ),
-            });
-        }
+        self.validate_embedding()?;
         #[cfg(feature = "mcp")]
         if let Some(names) = self.mcp.toolsets_names() {
             crate::mcp::Toolsets::from_names(&names)?;
@@ -581,6 +714,78 @@ impl Config {
         Ok(())
     }
 
+    /// The `index.embedding` rules: one model selection, resolvable names,
+    /// and no custom entry shadowing the registry.
+    #[cfg(feature = "default-index")]
+    fn validate_embedding(&self) -> Result<()> {
+        use crate::index::animist::ModelSpec;
+
+        let embedding = &self.index.embedding;
+        let registry: Vec<&str> = ModelSpec::ALL.iter().map(|spec| spec.name()).collect();
+        let mut custom: Vec<&str> = embedding.tract.models.keys().map(String::as_str).collect();
+        custom.sort_unstable();
+        for key in &custom {
+            if ModelSpec::from_name(key).is_some() {
+                return Err(crate::error::Error::Validation {
+                    reason: format!(
+                        "configuration: index.embedding.tract.models entry `{key}` shadows a \
+                         registry model name; rename the entry"
+                    ),
+                });
+            }
+        }
+        let custom = if custom.is_empty() {
+            "none".to_string()
+        } else {
+            custom.join(", ")
+        };
+        match (&self.index.model, &embedding.remote) {
+            // Ambiguity is an error, never a silently ignored side.
+            (Some(model), Some(remote)) => Err(crate::error::Error::Validation {
+                reason: format!(
+                    "configuration: index.model `{model}` conflicts with index.embedding.remote \
+                     ({} model `{}`); set one or the other",
+                    remote.provider_name(),
+                    remote.model()
+                ),
+            }),
+            (Some(model), None) => {
+                if ModelSpec::from_name(model).is_none()
+                    && !embedding.tract.models.contains_key(model)
+                {
+                    return Err(crate::error::Error::Validation {
+                        reason: format!(
+                            "configuration: unknown index.model `{model}` (known models: {}; \
+                             custom index.embedding.tract.models entries: {custom})",
+                            registry.join(", ")
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            (None, Some(remote)) if remote.dimensions() == 0 => {
+                Err(crate::error::Error::Validation {
+                    reason: format!(
+                        "configuration: index.embedding.remote.{}.dimensions must be >= 1",
+                        remote.provider_name()
+                    ),
+                })
+            }
+            (None, Some(_)) | (None, None) => Ok(()),
+        }
+    }
+
+    /// The embedding backend the configuration selects: `"local"`, or the
+    /// remote provider's name (`"ollama"`, `"llama-cpp"`, …).
+    #[cfg(feature = "default-index")]
+    pub fn embedding_backend(&self) -> &'static str {
+        self.index
+            .embedding
+            .remote
+            .as_ref()
+            .map_or("local", RemoteEmbeddingConfig::provider_name)
+    }
+
     /// The provenance trust policy derived from the `trust` section;
     /// imports with no entry are capped at `unverified` whatever their
     /// concepts claim.
@@ -612,7 +817,7 @@ impl Config {
 }
 
 /// Expands a leading `~` to the user's home directory.
-fn expand_home(path: &Path) -> Option<PathBuf> {
+pub(crate) fn expand_home(path: &Path) -> Option<PathBuf> {
     let text = path.to_str()?;
     if text == "~" {
         return home();
@@ -636,6 +841,9 @@ pub fn home_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(feature = "default-index")]
+    use animist::provider::tract::{Pooling, TractModelConfig, TractRuntime};
 
     fn write(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -814,6 +1022,20 @@ mod tests {
         );
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("argosy");
+        // The documented spelling, and the capitalized legacy alias.
+        for hybrid in ["hybrid", "Hybrid"] {
+            write(
+                &root.join("a.bml"),
+                &format!("index {{ search_mode = \"{hybrid}\" }}"),
+            );
+            let config = load(&root);
+            assert_eq!(config.index.search_mode, SearchModeConfig::Hybrid);
+            assert_eq!(
+                serde_json::to_value(config.index.search_mode).unwrap(),
+                serde_json::json!("hybrid"),
+                "JSON spells it as documented"
+            );
+        }
         write(&root.join("a.bml"), "index { search_mode = \"lexical\" }");
         let config = load(&root);
         assert_eq!(config.index.search_mode, SearchModeConfig::Lexical);
@@ -871,6 +1093,431 @@ mod tests {
         let mut config = Config::default();
         config.paths.index_db_name = Some("nested/index.db".into());
         assert!(config.validate().is_err());
+    }
+
+    #[cfg(feature = "default-index")]
+    fn embedding_config(body: &str) -> Config {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("argosy.bml"), body);
+        Config::load_from(Some(&tmp.path().join("argosy"))).unwrap()
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn embedding_section_parses_tract_runtime_and_a_remote_ollama_client() {
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    tract { runtime = "metal" }
+                    remote {
+                        ollama {
+                            model = "nomic-embed-text"
+                            dimensions = 768
+                            client { base_url = "http://127.0.0.1:11434/v1" }
+                        }
+                    }
+                    query_prefix = "search_query: "
+                    document_prefix = "search_document: "
+                }
+            }
+            "#,
+        );
+        let embedding = &config.index.embedding;
+        assert_eq!(embedding.tract.runtime, TractRuntime::Metal);
+        assert_eq!(embedding.tract.models_dir, None);
+        assert!(embedding.tract.models.is_empty());
+        let Some(RemoteEmbeddingConfig::Ollama(remote)) = &embedding.remote else {
+            panic!(
+                "the ollama block selects the ollama variant: {:?}",
+                embedding.remote
+            );
+        };
+        assert_eq!(remote.model, "nomic-embed-text");
+        assert_eq!(remote.dimensions, 768);
+        assert_eq!(remote.client.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(embedding.query_prefix.as_deref(), Some("search_query: "));
+        assert_eq!(
+            embedding.document_prefix.as_deref(),
+            Some("search_document: ")
+        );
+        assert_eq!(config.embedding_backend(), "ollama");
+        assert_eq!(Config::default().embedding_backend(), "local");
+    }
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn llama_cpp_variant_parses_with_credentials() {
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    remote {
+                        llama_cpp {
+                            model = "bge-m3"
+                            dimensions = 1024
+                            client { base_url = "http://host:9931/v1"  api_key = "sk-test-secret"
+                                      api_key_env = "LLAMA_API_KEY" }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        let Some(RemoteEmbeddingConfig::LlamaCpp(remote)) = &config.index.embedding.remote else {
+            panic!("llama_cpp selects the llama.cpp variant");
+        };
+        assert_eq!(remote.model, "bge-m3");
+        assert_eq!(remote.dimensions, 1024);
+        assert_eq!(remote.client.base_url, "http://host:9931/v1");
+        assert_eq!(remote.client.api_key_env.as_deref(), Some("LLAMA_API_KEY"));
+        assert_eq!(config.embedding_backend(), "llama-cpp");
+        assert_eq!(
+            config
+                .index
+                .embedding
+                .remote
+                .as_ref()
+                .unwrap()
+                .provider_name(),
+            "llama-cpp"
+        );
+
+        // Every remaining variant parses with a default client block.
+        for (block, provider) in [
+            ("omlx", "omlx"),
+            ("synthetic", "synthetic"),
+            ("ollama", "ollama"),
+            ("bedrock", "amazon-bedrock"),
+        ] {
+            let config = embedding_config(&format!(
+                "index {{ embedding {{ remote {{ {block} {{ model = \"m\"  dimensions = 8 }} }} }} }}"
+            ));
+            config.validate().unwrap();
+            let remote = config.index.embedding.remote.as_ref().unwrap();
+            assert_eq!(remote.provider_name(), provider);
+            assert_eq!(remote.model(), "m");
+            assert_eq!(remote.dimensions(), 8);
+        }
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn bedrock_variant_parses_region_credentials_and_both_dialects() {
+        use animist::provider::bedrock::{CohereInputType, EmbeddingProtocol, ListingMode};
+
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    remote {
+                        bedrock {
+                            model = "amazon.titan-embed-text-v2:0"
+                            dimensions = 1024
+                            client {
+                                region = "us-east-1"
+                                profile = "work"
+                                endpoint_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+                                listing_mode = "catalog"
+                                embedding_protocol = "titan"
+                                max_attempts = 5u32
+                                max_output_tokens = 1024u32
+                            }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        let Some(RemoteEmbeddingConfig::Bedrock(remote)) = &config.index.embedding.remote else {
+            panic!("bedrock selects the amazon-bedrock variant");
+        };
+        assert_eq!(remote.model, "amazon.titan-embed-text-v2:0");
+        assert_eq!(remote.dimensions, 1024);
+        assert_eq!(remote.client.region.as_deref(), Some("us-east-1"));
+        assert_eq!(remote.client.profile.as_deref(), Some("work"));
+        assert_eq!(remote.client.max_attempts, 5);
+        assert_eq!(remote.client.max_output_tokens, 1024);
+        assert_eq!(remote.client.listing_mode, ListingMode::Catalog);
+        assert!(matches!(
+            remote.client.embedding_protocol,
+            EmbeddingProtocol::Titan
+        ));
+        assert_eq!(
+            config
+                .index
+                .embedding
+                .remote
+                .as_ref()
+                .unwrap()
+                .provider_name(),
+            "amazon-bedrock"
+        );
+        assert_eq!(config.embedding_backend(), "amazon-bedrock");
+
+        // Cohere: the dialect is a struct variant, written as a nested block.
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    remote {
+                        bedrock {
+                            model = "cohere.embed-english-v3"
+                            dimensions = 1024
+                            client {
+                                region = "eu-west-1"
+                                embedding_protocol { cohere { input_type = "search_document" } }
+                            }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        let Some(RemoteEmbeddingConfig::Bedrock(remote)) = &config.index.embedding.remote else {
+            panic!("bedrock selects the amazon-bedrock variant");
+        };
+        assert!(matches!(
+            remote.client.embedding_protocol,
+            EmbeddingProtocol::Cohere {
+                input_type: CohereInputType::SearchDocument
+            }
+        ));
+        assert_eq!(remote.client.region.as_deref(), Some("eu-west-1"));
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn unknown_provider_block_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("argosy.bml"),
+            r#"
+            index {
+                embedding { remote { openai { model = "m"  dimensions = 8 } } }
+            }
+            "#,
+        );
+        let err = Config::load_from(Some(&tmp.path().join("argosy"))).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("openai") || msg.contains("unknown"), "{msg}");
+
+        // Two provider blocks in one `remote` are an ambiguity, never a pick.
+        write(
+            &tmp.path().join("argosy.bml"),
+            r#"
+            index {
+                embedding {
+                    remote {
+                        ollama { model = "a"  dimensions = 8 }
+                        omlx { model = "b"  dimensions = 8 }
+                    }
+                }
+            }
+            "#,
+        );
+        assert!(Config::load_from(Some(&tmp.path().join("argosy"))).is_err());
+
+        // Unknown keys inside a provider block are rejected too.
+        write(
+            &tmp.path().join("argosy.bml"),
+            r#"
+            index { embedding { remote { ollama { model = "m"  dimensions = 8  timeout_ms = 1 } } } }
+            "#,
+        );
+        let err = Config::load_from(Some(&tmp.path().join("argosy"))).unwrap_err();
+        assert!(format!("{err:#}").contains("timeout_ms"), "{err:#}");
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn remote_requires_model_and_dimensions() {
+        for (body, needle) in [
+            (
+                r#"index { embedding { remote { ollama { dimensions = 8 } } } }"#,
+                "model",
+            ),
+            (
+                r#"index { embedding { remote { ollama { model = "m" } } } }"#,
+                "dimensions",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write(&tmp.path().join("argosy.bml"), body);
+            let err = Config::load_from(Some(&tmp.path().join("argosy"))).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{body}: {err:#}");
+        }
+        // Plain integer literals lex as signed; `dimensions` accepts them.
+        let config = embedding_config(
+            r#"index { embedding { remote { ollama { model = "m"  dimensions = 8 } } } }"#,
+        );
+        assert_eq!(
+            config.index.embedding.remote.as_ref().unwrap().dimensions(),
+            8
+        );
+        let mut zero = config.clone();
+        if let Some(RemoteEmbeddingConfig::Ollama(remote)) = &mut zero.index.embedding.remote {
+            remote.dimensions = 0;
+        }
+        let err = zero.validate().unwrap_err();
+        assert!(err.to_string().contains("dimensions must be >= 1"), "{err}");
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn index_model_conflicts_with_remote() {
+        let mut config = Config::default();
+        config.index.model = Some("all-minilm-l6-v2".into());
+        config.index.embedding.remote = Some(RemoteEmbeddingConfig::Ollama(RemoteProviderConfig {
+            model: "nomic-embed-text".into(),
+            dimensions: 768,
+            client: Default::default(),
+        }));
+        let err = config.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index.model `all-minilm-l6-v2` conflicts"),
+            "{msg}"
+        );
+        assert!(msg.contains("ollama model `nomic-embed-text`"), "{msg}");
+        config.index.model = None;
+        assert!(config.validate().is_ok());
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn custom_entries_parse_select_through_index_model_and_cannot_shadow_the_registry() {
+        // Block form, with an animist-typed integer spelled with its suffix.
+        let config = embedding_config(
+            r#"
+            index {
+                model = "mine"
+                embedding {
+                    tract {
+                        runtime = "cpu"
+                        models_dir = "~/models"
+                        models {
+                            "mine" {
+                                onnx = "mine.onnx"
+                                tokenizer = "tok.json"
+                                pooling = "cls"
+                                max_sequence_length = 256u32
+                            }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        let tract = &config.index.embedding.tract;
+        assert_eq!(tract.runtime, TractRuntime::Cpu);
+        assert_eq!(tract.models_dir.as_deref(), Some(Path::new("~/models")));
+        let mine = &tract.models["mine"];
+        assert_eq!(mine.onnx, PathBuf::from("mine.onnx"));
+        assert_eq!(mine.tokenizer, PathBuf::from("tok.json"));
+        assert_eq!(mine.pooling, Pooling::Cls);
+        assert_eq!(mine.max_sequence_length.get(), 256);
+        assert!(mine.normalize);
+        assert_eq!(config.model_name(), "mine");
+
+        // Inline table form, with the integer fields left at their defaults.
+        let config = embedding_config(
+            r#"
+            index {
+                embedding {
+                    tract { models = { "tiny" = { onnx = "t.onnx", tokenizer = "t.json" } } }
+                }
+                model = "tiny"
+            }
+            "#,
+        );
+        config.validate().unwrap();
+        let tiny = &config.index.embedding.tract.models["tiny"];
+        assert_eq!(tiny.pooling, Pooling::Mean);
+        assert_eq!(tiny.max_sequence_length.get(), 512);
+        assert_eq!(config.model_name(), "tiny");
+
+        // Unknown names list both registries; registry names cannot be shadowed.
+        let mut config = Config::default();
+        config.index.model = Some("giant-lm-9000".into());
+        let err = config.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown index.model `giant-lm-9000`"), "{msg}");
+        assert!(msg.contains("all-minilm-l6-v2, bge-small-en-v1.5"), "{msg}");
+        assert!(msg.contains("entries: none"), "{msg}");
+        config.index.embedding.tract.models.insert(
+            "mine".into(),
+            TractModelConfig::builder()
+                .onnx("m.onnx")
+                .tokenizer("t.json")
+                .build(),
+        );
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("entries: mine"), "{err}");
+        config.index.embedding.tract.models.insert(
+            "bge-small-en-v1.5".into(),
+            TractModelConfig::builder()
+                .onnx("m.onnx")
+                .tokenizer("t.json")
+                .build(),
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("shadows a registry model name"),
+            "{err}"
+        );
+        config.index.embedding.tract.models.clear();
+        config.index.model = Some("all-minilm-l6-v2".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[cfg(feature = "default-index")]
+    #[test]
+    fn remote_config_debug_and_json_omit_the_client_secret() {
+        use animist::provider::llama_cpp::LlamaCppConfig;
+
+        let secret = "sk-test-secret";
+        let mut config = Config::default();
+        config.index.embedding.remote =
+            Some(RemoteEmbeddingConfig::LlamaCpp(RemoteProviderConfig {
+                model: "bge-m3".into(),
+                dimensions: 1024,
+                client: LlamaCppConfig {
+                    base_url: "http://host:9931/v1".into(),
+                    api_key: Some(secret.into()),
+                    api_key_env: Some("LLAMA_API_KEY".into()),
+                    catalog: None,
+                },
+            }));
+        config.validate().unwrap();
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains(secret),
+            "Debug never prints the key: {debug}"
+        );
+        assert!(debug.contains("bge-m3"), "{debug}");
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            !json.contains(secret),
+            "Serialize never prints the key: {json}"
+        );
+        assert!(
+            !json.contains("\"api_key\":"),
+            "the key field itself is skipped: {json}"
+        );
+        assert!(
+            json.contains("\"llama_cpp\":{\"model\":\"bge-m3\",\"dimensions\":1024"),
+            "{json}"
+        );
+        // Round-trips back into the same configuration (minus the skipped key).
+        if let Some(RemoteEmbeddingConfig::LlamaCpp(remote)) = &mut config.index.embedding.remote {
+            remote.client.api_key = None;
+        }
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, config);
     }
 
     #[test]
