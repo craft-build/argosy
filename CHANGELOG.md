@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/craft-build/argosy/compare/v0.8.3...v0.9.0) - 2026-12-04
+
+### Added
+
+- *(index)* [**breaking**] embed through animist with remote and custom models
+
+### Fixed
+
+- *(tests)* negotiate 2026-07-28 in the SEP-2549 cache hint e2e tests
+
+### Other
+
+- *(deps)* bump dependencies
+
 ## [0.8.3](https://github.com/craft-build/argosy/compare/v0.8.2...v0.8.3) - 2026-11-20
 
 ### Other
