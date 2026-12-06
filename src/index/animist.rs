@@ -6,8 +6,9 @@
 //! [`model_cache_dir`] on first use; custom entries point at files on disk)
 //! and remote OpenAI-compatible embedding servers. animist's `embed` is
 //! async while argosy's callers are sync (the CLI, tokio's blocking pool),
-//! so one process-global executor thread owns the runtime every call runs
-//! on; remote requests fan out on it, a bounded number in flight per call.
+//! so the process-global `crate::executor` thread owns the runtime every
+//! call runs on; remote requests fan out on it, a bounded number in flight
+//! per call.
 //!
 //! Every backend derives its model identity offline ([`ProviderSpec::model_id`]),
 //! so a serving process starts without touching the network; the index
@@ -19,9 +20,8 @@ use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use animist::provider::ProviderError;
 use animist::provider::bedrock::EmbeddingProtocol;
@@ -33,12 +33,13 @@ use snafu::{OptionExt, ResultExt};
 
 use crate::config::{Config, RemoteEmbeddingConfig};
 use crate::error::{EmbeddingSnafu, IndexSnafu, IoSnafu, Result};
+use crate::executor::{BoxFuture, ExecutorError};
 
 use super::EmbeddingProvider;
 
 /// The animist release the recorded model identity is tied to; bump it with
 /// the `animist` dependency so a backend upgrade rebuilds indexes once.
-const ANIMIST_BACKEND_VERSION: &str = "0.9";
+const ANIMIST_BACKEND_VERSION: &str = "0.10";
 
 /// The Hugging Face repo holding the default MiniLM model's weights.
 const MODEL_REPO: &str = "sentence-transformers/all-MiniLM-L6-v2";
@@ -488,110 +489,26 @@ fn embedding_failed(reason: impl fmt::Display) -> crate::error::Error {
 #[derive(Debug)]
 enum EmbedFailure {
     Provider(Box<ProviderError>),
-    /// The executor thread stopped before or during the job.
-    ExecutorStopped,
-    /// The executor thread could not be started.
-    ExecutorUnavailable,
-    /// A job panicked on the executor thread; the thread itself keeps serving.
-    JobPanicked,
+    /// The executor never ran the job to completion.
+    Executor(ExecutorError),
 }
 
 impl fmt::Display for EmbedFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EmbedFailure::Provider(err) => write!(f, "{err:#}"),
-            EmbedFailure::ExecutorStopped => {
-                f.write_str("the embedding executor thread stopped; restart argosy and retry")
-            }
-            EmbedFailure::ExecutorUnavailable => {
-                f.write_str("the embedding executor thread could not be started")
-            }
-            EmbedFailure::JobPanicked => {
-                f.write_str("the embedding backend panicked while embedding; retry the operation")
-            }
+            EmbedFailure::Executor(err) => write!(f, "{err}"),
         }
     }
 }
 
-/// A boxed future run to completion on the executor thread.
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// One animist `embed` call (or client construction), run on the executor.
 type Job<T> = BoxFuture<std::result::Result<T, EmbedFailure>>;
-/// A unit of work for the executor thread: drives one future on the runtime
-/// and answers through its captured reply channel.
-type Task = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
-
-/// The sync-to-async bridge: a dedicated thread running one current-thread
-/// tokio runtime, fed over a std channel.
-///
-/// argosy's [`EmbeddingProvider`] is sync and is called from plain threads
-/// or tokio's blocking pool — neither can `block_on` (the MCP runtime is
-/// multi-threaded and `Handle::block_on` panics inside it), and a runtime
-/// per call would drop the remote connection pool after every request.
-struct Executor {
-    tasks: mpsc::Sender<Task>,
-}
-
-impl Executor {
-    /// Spawns the runtime thread; the process-global executor is created
-    /// once through [`executor`].
-    fn spawn() -> std::io::Result<Self> {
-        let (tasks, receiver) = mpsc::channel::<Task>();
-        std::thread::Builder::new()
-            .name("argosy-embed".into())
-            .spawn(move || Self::serve(receiver))?;
-        Ok(Self { tasks })
-    }
-
-    /// The thread body: drives one task at a time to completion on a
-    /// current-thread runtime, so a dropped future never outlives its reply.
-    fn serve(receiver: mpsc::Receiver<Task>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            // Nothing can run: dropping `receiver` fails every caller fast.
-            return;
-        };
-        for task in receiver {
-            task(&runtime);
-        }
-    }
-
-    /// Runs `job` on the executor thread, blocking the caller until it
-    /// completes; a dropped reply means the executor stopped mid-job.
-    fn run<T: Send + 'static>(&self, job: Job<T>) -> std::result::Result<T, EmbedFailure> {
-        let (reply, replies) = mpsc::channel();
-        let task: Task = Box::new(move |runtime| {
-            // A panicking job must not take the executor down with it.
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(job)))
-                    .unwrap_or_else(|_| Err(EmbedFailure::JobPanicked));
-            let _ = reply.send(outcome);
-        });
-        self.tasks
-            .send(task)
-            .map_err(|_| EmbedFailure::ExecutorStopped)?;
-        replies.recv().map_err(|_| EmbedFailure::ExecutorStopped)?
-    }
-}
-
-/// The process-global executor, started on the first embed.
-fn executor() -> std::result::Result<&'static Executor, EmbedFailure> {
-    static EXECUTOR: OnceLock<std::io::Result<Executor>> = OnceLock::new();
-    match EXECUTOR.get_or_init(Executor::spawn) {
-        Ok(executor) => Ok(executor),
-        Err(_) => Err(EmbedFailure::ExecutorUnavailable),
-    }
-}
 
 /// Runs one [`Job`] on the executor, folding an executor-level failure and
 /// the job's own failure into one [`EmbedFailure`].
 fn run_job<T: Send + 'static>(job: Job<T>) -> std::result::Result<T, EmbedFailure> {
-    match executor() {
-        Ok(executor) => executor.run(job),
-        Err(failure) => Err(failure),
-    }
+    crate::executor::run(job).map_err(EmbedFailure::Executor)?
 }
 
 /// Where the model weights are cached: `$ARGOSY_EMBED_CACHE_DIR` (the legacy
@@ -687,25 +604,6 @@ fn download(cache: &Path, spec: ModelSpec) -> Result<(PathBuf, PathBuf)> {
     Ok((fetch(MODEL_ONNX_FILE)?, fetch(TOKENIZER_FILE)?))
 }
 
-/// Non-Apple hosts run tract's CPU runtime with the multithread matmul
-/// executor (animist does not set it); once per process, before the first load.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn set_multithread_executor() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        tract_linalg::multithread::set_default_executor(
-            tract_linalg::multithread::Executor::multithread(threads),
-        );
-    });
-}
-
-/// Apple Silicon runs Metal, where the CPU matmul executor is irrelevant.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn set_multithread_executor() {}
-
 /// A loaded animist embedding backend: the local tract encoder or a remote
 /// server, behind argosy's sync [`EmbeddingProvider`].
 pub struct AnimistProvider {
@@ -766,7 +664,7 @@ impl AnimistProvider {
     }
 
     fn load_tract(tract: &TractSpec) -> Result<Self> {
-        set_multithread_executor();
+        crate::executor::prepare_tract_cpu();
         let (id, entry, models_dir, dimensions, query_instruction) = match &tract.entry {
             TractEntry::Registry(spec) => {
                 let cache = resolve_cache(tract.cache.as_deref())?;
@@ -1045,7 +943,7 @@ where
                 }
             }
             Ok(Err(failure)) => return Err(failure),
-            Err(_) => return Err(EmbedFailure::JobPanicked),
+            Err(_) => return Err(EmbedFailure::Executor(ExecutorError::Panicked)),
         }
     }
     Ok(results
@@ -1279,7 +1177,7 @@ mod tests {
         assert_eq!(default.model_id(), ModelSpec::default().model_id());
         assert_eq!(
             default.model_id(),
-            "animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.9"
+            "animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.10"
         );
         assert_eq!(default.dimensions(), 384);
         assert_eq!(default.backend(), "tract");
@@ -1310,7 +1208,7 @@ mod tests {
         assert_eq!(bge.pooling(), Pooling::Cls);
         assert!(
             bge.model_id()
-                .contains("BAAI/bge-small-en-v1.5@animist-0.9")
+                .contains("BAAI/bge-small-en-v1.5@animist-0.10")
         );
         assert_ne!(bge.model_id(), ModelSpec::default().model_id());
         // Query-side asymmetry: BGE prefixes an instruction, MiniLM does not.
@@ -1771,7 +1669,7 @@ mod tests {
                     in_flight.current.fetch_sub(1, Ordering::SeqCst);
                     in_flight.finished.fetch_add(1, Ordering::SeqCst);
                     if fail {
-                        Err(EmbedFailure::ExecutorStopped)
+                        Err(EmbedFailure::Executor(ExecutorError::Stopped))
                     } else {
                         Ok(index)
                     }
@@ -1835,7 +1733,7 @@ mod tests {
         });
         let failure = run_fan_out(10, 2, run).unwrap_err();
         assert!(
-            matches!(failure, EmbedFailure::ExecutorStopped),
+            matches!(failure, EmbedFailure::Executor(ExecutorError::Stopped)),
             "{failure:?}"
         );
         // The other worker's call was aborted mid-flight: nothing else finished.
@@ -1853,7 +1751,10 @@ mod tests {
             })
         });
         let failure = run_fan_out(4, 2, run).unwrap_err();
-        assert!(matches!(failure, EmbedFailure::JobPanicked), "{failure:?}");
+        assert!(
+            matches!(failure, EmbedFailure::Executor(ExecutorError::Panicked)),
+            "{failure:?}"
+        );
         assert_eq!(
             run_fan_out(3, 2, tracking_run(|_| Reply::default()).0).unwrap(),
             vec![0, 1, 2]
@@ -1918,15 +1819,13 @@ mod tests {
     }
 
     #[test]
-    fn executor_serves_concurrent_callers_and_reports_a_stopped_thread() {
-        let executor = Arc::new(Executor::spawn().unwrap());
+    fn run_job_serves_concurrent_callers_and_maps_executor_failures() {
         let handles: Vec<_> = (0..8)
             .map(|n| {
-                let executor = Arc::clone(&executor);
                 std::thread::spawn(move || {
                     // Jobs carry their own output type, like client construction does.
                     let job: Job<f32> = Box::pin(async move { Ok(n as f32) });
-                    executor.run(job).unwrap()
+                    run_job(job).unwrap()
                 })
             })
             .collect();
@@ -1937,23 +1836,18 @@ mod tests {
         // A panicking job is reported (the test's stderr shows its panic), and
         // the executor keeps serving.
         let job: Job<()> = Box::pin(async move { panic!("boom") });
-        let failure = executor.run(job).unwrap_err();
-        assert!(matches!(failure, EmbedFailure::JobPanicked), "{failure:?}");
-        let job: Job<()> = Box::pin(async move { Ok(()) });
+        let failure = run_job(job).unwrap_err();
         assert!(
-            executor.run(job).is_ok(),
-            "the thread survives a panicking job"
+            matches!(failure, EmbedFailure::Executor(ExecutorError::Panicked)),
+            "{failure:?}"
         );
-
-        // A sender whose thread is gone is refused with an actionable error.
-        let (tasks, _) = mpsc::channel::<Task>();
-        let stopped = Executor { tasks };
         let job: Job<()> = Box::pin(async move { Ok(()) });
-        let failure = stopped.run(job).unwrap_err();
-        assert!(matches!(failure, EmbedFailure::ExecutorStopped));
-        let err = embedding_failed(failure);
+        assert!(run_job(job).is_ok(), "the thread survives a panicking job");
+
+        // An executor-level failure reads as an embedding error with the
+        // executor's actionable text.
+        let err = embedding_failed(EmbedFailure::Executor(ExecutorError::Stopped));
         assert!(err.to_string().contains("executor thread stopped"), "{err}");
-        drop(executor);
     }
 
     #[test]

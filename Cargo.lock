@@ -42,9 +42,9 @@ dependencies = [
 
 [[package]]
 name = "animist"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317549c70aef64b765ebce41390d7a48b6b0124b364d6dac58472914cb361e09"
+checksum = "fc43f8e077187e17ddbfd40a18a7fe82997c269c83831c9c1d9fdbbf06cb385c"
 dependencies = [
  "anyhow",
  "arc-handle",
@@ -4742,6 +4742,7 @@ dependencies = [
  "anyhow",
  "boow",
  "erased-serde",
+ "flate2",
  "half",
  "serde_json",
  "tract-api",
@@ -4939,6 +4940,7 @@ checksum = "fdec7117f248d8243fecba656c3f6b60283c9012eb932d1fcc40e009789cad89"
 dependencies = [
  "byteorder",
  "erased-serde",
+ "flate2",
  "log",
  "nom 8.0.0",
  "nom-language",

@@ -176,25 +176,56 @@ Agents reach all of this through the tools and `argosy://` resources, never by
 reading the argosy state directory on disk — the on-disk layout is an
 implementation detail, not a supported interface.
 
-When a Jev-compatible decision endpoint is configured (the optional
-`decision { ... }` section in `argosy.bml` — a self-hosted `laya-serve` or any
-Jev server), three advisory capabilities turn on. The `ask` tool retrieves
-candidate concepts, asks the endpoint which candidate answers the
-question, and returns the selection with its calibrated confidence.
-`search_rules` reranks candidate rules by applicability to the code under
-review, writing an `applicability` probability onto each hit. And
+When a decision provider is configured (the optional `decision { ... }`
+section in `argosy.bml` — a self-hosted `laya-serve`, any Jev-compatible
+endpoint, or a local tract model), three advisory capabilities turn on. The
+`ask` tool retrieves candidate concepts, asks the provider which candidate
+answers the question, and returns the selection with its calibrated
+confidence. `search_rules` reranks candidate rules by applicability to the code
+under review, writing an `applicability` probability onto each hit. And
 `report_finding` records an advisory `assessment` on each finding (whether the
 code supports it and what severity it reads as), visible through
 `review_findings`. Every decision request is fitted to a token budget
 (`decision.max_input_tokens`, default 512 — the smallest context laya's
-checkpoints read): over-budget requests are trimmed before sending, longest
+checkpoints read): over-budget requests are trimmed before inference, longest
 fields first and marked in place, so a long question, rule set, or diff hunk
-neither errors at the endpoint nor gets silently cut past its questions.
-All three are fail-open: when decisions are disabled or the
-endpoint is unavailable, `ask` returns the embedding hits, rules keep their
-embedding order, and findings are recorded unassessed. None of it ever filters
-or drops a finding. argosy ships no model weights for this — the endpoint is
-the user's to run or subscribe to.
+neither errors at the provider nor gets silently cut past its questions.
+All three are fail-open: when decisions are disabled or the provider is
+unavailable, `ask` returns the embedding hits, rules keep their embedding
+order, and findings are recorded unassessed. None of it ever filters or drops
+a finding. argosy ships no model weights for this — the endpoint is the
+user's to run or subscribe to, and the tract artifacts are the user's to
+export.
+
+`provider = "tract"` decides in-process instead: a decision model runs on
+[tract](https://github.com/craft-build/animist/blob/main/docs/tract.md#decision-models)
+through animist 0.10, the way `index.embedding.tract` runs embeddings — no
+server, no API key, no endpoint to validate. No decision model has been
+published yet, so there is no preset to download (argosy downloads nothing
+here): `decision.tract.decision_models` points at directories you exported
+yourself — a directory holding `readout.json` plus `model.onnx` (or
+`model.nnef.tgz`), and the `tokenizer.json` it names. `decision.model`
+selects the entry and is required. `decision.timeout_ms` does not apply: a
+graph compile or forward pass cannot be interrupted. Artifacts load and
+compile on first use.
+
+```bml
+decision {
+    enabled = true
+    provider = "tract"                 # laya-serve (default) | jev | tract
+    model = "laya"                     # selects a decision_models entry (required for tract)
+    max_input_tokens = 512             # still applied before inference
+    tract {
+        models_dir = "~/models"        # base for relative artifact/tokenizer paths; `~` expands at load
+        runtime = "auto"               # auto | cpu | metal | cuda
+        decision_models {
+            "laya" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
+        }
+    }
+}
+```
+
+`endpoint`, `api_key_env` and `timeout_ms` are ignored for `provider = "tract"`.
 
 ### Trust and integrity of imported argosys
 

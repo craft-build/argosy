@@ -1,9 +1,12 @@
 //! The optional decision layer: a client for a Jev-compatible decision
-//! endpoint (`POST /v1/systemone`), off unless configured.
+//! endpoint (`POST /v1/systemone`) or an in-process tract model, off
+//! unless configured.
 //!
 //! Confidence is never reinterpreted; providers compute it differently.
 
 mod budget;
+#[cfg(feature = "decision-tract")]
+mod tract;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -30,7 +33,9 @@ const CONFIDENCE_KEYS: [&str; 2] = ["answer_confidence", "confidence"];
 const ANSWER_KEYS: [&str; 3] = ["choice", "score", "noul"];
 
 /// One typed question in the Jev `choice` / `score` / `noul` vocabulary.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Deserializes so providers with their own typed questions (tract) can
+/// read the wire shape back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Question {
     /// A single label from a named option set.
@@ -241,8 +246,9 @@ impl DecisionProvider for Disabled {
 
     fn decide(&self, _request: &DecisionRequest) -> Result<DecisionResponse> {
         Err(Error::Decision {
-            reason: "no decision endpoint is enabled; set `decision.enabled = true` and run a \
-                     Jev-compatible server (e.g. `laya-serve`), or leave the feature off"
+            reason: "no decision provider is enabled; set `decision.enabled = true` and run a \
+                     Jev-compatible server (e.g. `laya-serve`) or configure a local tract \
+                     model, or leave the feature off"
                 .to_string(),
         })
     }
@@ -297,17 +303,6 @@ impl JevClient {
         })
     }
 
-    /// The request as it will be sent: the configured model applied when the
-    /// caller left it open, then fitted to the input-token budget.
-    fn prepared(&self, request: &DecisionRequest) -> DecisionRequest {
-        let mut owned = request.clone();
-        if owned.model.is_none() {
-            owned.model = self.model.clone();
-        }
-        budget::fit_request(&mut owned, self.max_input_tokens);
-        owned
-    }
-
     /// The resolved base URL (no trailing slash).
     pub fn endpoint(&self) -> &str {
         &self.endpoint
@@ -347,7 +342,7 @@ impl DecisionProvider for JevClient {
             });
         }
         let url = format!("{}/v1/systemone", self.endpoint);
-        let owned = self.prepared(request);
+        let owned = fit(request, self.model.as_deref(), self.max_input_tokens);
         let mut builder = self.http.post(&url).json(&owned);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
@@ -411,7 +406,7 @@ impl DecisionProvider for JevClient {
 }
 
 /// Builds the configured provider: [`Disabled`] when decisions are off, a
-/// [`JevClient`] otherwise.
+/// [`JevClient`] or an in-process tract model otherwise.
 pub fn provider_from_config(config: &DecisionConfig) -> Result<Box<dyn DecisionProvider>> {
     if !config.enabled {
         return Ok(Box::new(Disabled));
@@ -420,7 +415,23 @@ pub fn provider_from_config(config: &DecisionConfig) -> Result<Box<dyn DecisionP
         DecisionProviderConfig::LayaServe | DecisionProviderConfig::Jev => {
             Ok(Box::new(JevClient::new(config)?))
         }
+        #[cfg(feature = "decision-tract")]
+        DecisionProviderConfig::Tract => {
+            Ok(Box::new(crate::decision::tract::TractDecider::new(config)?))
+        }
     }
+}
+
+/// The request as every provider sends it: `model` applied when the caller
+/// left it open, then fitted to the input-token budget
+/// ([`budget::fit_request`]).
+fn fit(request: &DecisionRequest, model: Option<&str>, max_input_tokens: usize) -> DecisionRequest {
+    let mut owned = request.clone();
+    if owned.model.is_none() {
+        owned.model = model.map(str::to_string);
+    }
+    budget::fit_request(&mut owned, max_input_tokens);
+    owned
 }
 
 /// A short, single-line excerpt of a response body for error messages.
@@ -461,6 +472,26 @@ mod tests {
         .unwrap();
         assert_eq!(score["type"], "score");
         assert_eq!(score["criteria"][2], "blocking");
+    }
+
+    #[test]
+    fn questions_round_trip_through_the_wire_shape() {
+        let questions = [
+            Question::noul("Is it urgent?"),
+            Question::choice(
+                "Which team?",
+                [
+                    ("billing", "invoices and refunds"),
+                    ("tech", "bugs and outages"),
+                ],
+            ),
+            Question::score("How urgent?", ["not urgent", "soon", "blocking"]),
+        ];
+        for question in questions {
+            let wire = serde_json::to_value(&question).unwrap();
+            let back: Question = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, question);
+        }
     }
 
     #[test]
@@ -538,30 +569,27 @@ mod tests {
     }
 
     #[test]
-    fn prepared_applies_the_default_model_and_fits_the_budget() {
-        let config = DecisionConfig {
-            endpoint: Some("http://127.0.0.1:8000".to_string()),
-            model: Some("english".to_string()),
-            max_input_tokens: 64,
-            ..DecisionConfig::default()
-        };
-        let client = JevClient::new(&config).unwrap();
-
+    fn fit_applies_the_default_model_and_fits_the_budget() {
         let small = DecisionRequest::new(serde_json::json!({"question": "what is a bundle?"}));
-        let prepared = client.prepared(&small);
+        let prepared = fit(&small, Some("english"), 64);
         assert_eq!(prepared.model.as_deref(), Some("english"));
         assert_eq!(prepared.state, small.state);
 
         let pinned = small.clone().with_model("typed-decisions");
         assert_eq!(
-            client.prepared(&pinned).model.as_deref(),
+            fit(&pinned, Some("english"), 64).model.as_deref(),
             Some("typed-decisions")
         );
+
+        // A provider without a passthrough leaves the caller's choice alone.
+        let bare = fit(&pinned, None, 64);
+        assert_eq!(bare.model.as_deref(), Some("typed-decisions"));
+        assert_eq!(fit(&small, None, 64).model, None);
 
         let large = DecisionRequest::new(serde_json::json!({
             "code_under_review": "let x = 1;\n".repeat(500),
         }));
-        let prepared = client.prepared(&large);
+        let prepared = fit(&large, Some("english"), 64);
         let code = prepared.state["code_under_review"].as_str().unwrap();
         assert!(code.contains("chars cut…"));
         assert!(budget::request_tokens(&prepared) <= 64);

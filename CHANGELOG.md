@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(decision)* decide in-process on tract models (animist 0.10) as an alternative to the endpoint
+
+### Other
+
+- *(deps)* animist 0.10 — recorded embedding identities move to `…@animist-0.10`, so an existing index rebuilds once
+
 ## [0.9.1](https://github.com/craft-build/argosy/compare/v0.9.0...v0.9.1) - 2026-12-04
 
 ### Fixed

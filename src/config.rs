@@ -78,6 +78,12 @@
 //!     timeout_ms = 3000
 //!     model = "english"                  // optional passthrough
 //!     max_input_tokens = 512             // trim over-budget requests (estimated)
+//!     # Or decide in-process on a local tract model; the endpoint keys above
+//!     # are then ignored and `model` selects the `decision_models` entry:
+//!     # provider = "tract"
+//!     # tract { models_dir = "~/models"  runtime = "auto"
+//!     #         decision_models { "laya" { artifact = "laya-onnx"
+//!     #                                   tokenizer = "laya-onnx/tokenizer.json" } } }
 //! }
 //! ```
 
@@ -135,7 +141,8 @@ pub struct Config {
     pub session: SessionConfig,
     /// Per-import maximum OKF trust tiers (see [`TrustPolicy`]).
     pub trust: HashMap<String, TrustTier>,
-    /// Defaults for the optional Jev-compatible decision endpoint.
+    /// Defaults for the optional decision layer: a Jev-compatible endpoint
+    /// or an in-process tract model.
     pub decision: DecisionConfig,
 }
 
@@ -472,26 +479,30 @@ impl SessionConfig {
     }
 }
 
-/// Defaults for the optional Jev-compatible decision endpoint.
+/// The optional decision layer: a Jev-compatible HTTP endpoint (the
+/// default) or a local tract model run in-process (`provider = "tract"`).
 ///
 /// When disabled, every decision-backed feature degrades to its non-decision behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecisionConfig {
-    /// Enable calls to a Jev-compatible decision endpoint.
+    /// Enable the decision layer.
     pub enabled: bool,
-    /// Which endpoint family this configuration targets.
+    /// Which backend this configuration targets.
     pub provider: DecisionProviderConfig,
     /// Base URL of the endpoint; `None` uses the provider's default.
+    /// Ignored for `provider = "tract"`.
     pub endpoint: Option<String>,
     /// Name of the environment variable holding the bearer token, never
-    /// the secret itself.
+    /// the secret itself. Ignored for `provider = "tract"`.
     pub api_key_env: Option<String>,
-    /// Per-request timeout in milliseconds.
+    /// Per-request timeout in milliseconds; endpoint providers only — a
+    /// tract graph compiles and runs for as long as it takes.
     #[serde(deserialize_with = "flex_uint")]
     pub timeout_ms: usize,
-    /// Optional checkpoint/model passthrough honored by servers that support
-    /// it.
+    /// Checkpoint/model passthrough honored by servers that support it;
+    /// for `provider = "tract"`, the `decision.tract.decision_models` entry
+    /// to run (required).
     pub model: Option<String>,
     /// Approximate input-token budget for one decision request.
     ///
@@ -499,6 +510,9 @@ pub struct DecisionConfig {
     /// heuristic, not a tokenizer.
     #[serde(deserialize_with = "flex_uint")]
     pub max_input_tokens: usize,
+    /// The in-process tract backend; required when `provider = "tract"`.
+    #[cfg(feature = "decision-tract")]
+    pub tract: Option<DecisionTractConfig>,
 }
 
 impl Default for DecisionConfig {
@@ -511,6 +525,8 @@ impl Default for DecisionConfig {
             timeout_ms: 3000,
             model: None,
             max_input_tokens: 512,
+            #[cfg(feature = "decision-tract")]
+            tract: None,
         }
     }
 }
@@ -531,13 +547,92 @@ impl DecisionConfig {
             .unwrap_or_else(|| self.provider.default_api_key_env())
     }
 
-    /// The per-request timeout.
+    /// The per-request timeout (endpoint providers only).
     pub fn timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.timeout_ms as u64)
     }
+
+    /// The tract selection a `provider = "tract"` configuration names: the
+    /// `decision.tract` block and the `decision_models` key `model` selects.
+    ///
+    /// [`Config::validate`] applies this to an enabled configuration; the
+    /// provider's constructor applies it regardless, so library callers get
+    /// the same messages.
+    #[cfg(feature = "decision-tract")]
+    pub(crate) fn tract_selection(&self) -> Result<(&DecisionTractConfig, &str)> {
+        let tract = self
+            .tract
+            .as_ref()
+            .ok_or_else(|| crate::error::Error::Validation {
+                reason: "configuration: decision.tract is required when provider is tract"
+                    .to_string(),
+            })?;
+        let configured = listing(tract.decision_models.keys());
+        let model = self
+            .model
+            .as_deref()
+            .ok_or_else(|| crate::error::Error::Validation {
+                reason: format!(
+                    "configuration: decision.model is required when provider is tract (selects a \
+                 decision_models entry; configured: {configured})"
+                ),
+            })?;
+        if !tract.decision_models.contains_key(model) {
+            return Err(crate::error::Error::Validation {
+                reason: format!(
+                    "configuration: decision.model `{model}` is not a decision.tract.decision_models \
+                     entry (configured: {configured})"
+                ),
+            });
+        }
+        Ok((tract, model))
+    }
 }
 
-/// The Jev-compatible endpoint families argosy knows a default for.
+/// `decision.tract`: the in-process decision backend, mirroring
+/// `index.embedding.tract`. argosy-owned rather than animist's `TractConfig`
+/// so an embedding `models` map — never read here — cannot be configured.
+#[cfg(feature = "decision-tract")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecisionTractConfig {
+    /// Base directory for relative `artifact`/`tokenizer` paths; `~`
+    /// expands at load.
+    pub models_dir: Option<PathBuf>,
+    /// Execution backend handed to tract.
+    pub runtime: animist::provider::tract::TractRuntime,
+    /// Decision artifact entries, keyed by the `decision.model` that
+    /// selects them. argosy downloads nothing: the artifacts are the
+    /// user's to export.
+    pub decision_models: std::collections::BTreeMap<String, TractDecisionModelConfig>,
+}
+
+/// One `decision.tract.decision_models` entry: a directory holding
+/// `readout.json` plus `model.onnx` (or `model.nnef.tgz`), and the
+/// `tokenizer.json` its labels resolve with.
+#[cfg(feature = "decision-tract")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TractDecisionModelConfig {
+    /// Decision artifact directory; relative paths resolve against `models_dir`.
+    pub artifact: PathBuf,
+    /// Hugging Face `tokenizer.json` for the artifact.
+    pub tokenizer: PathBuf,
+}
+
+/// Lists map keys for an error, or `none`.
+#[cfg(feature = "decision-tract")]
+fn listing<'a>(keys: impl Iterator<Item = &'a String>) -> String {
+    let mut keys: Vec<&str> = keys.map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        "none".to_string()
+    } else {
+        keys.join(", ")
+    }
+}
+
+/// The decision backends argosy knows a default for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecisionProviderConfig {
@@ -546,6 +641,10 @@ pub enum DecisionProviderConfig {
     LayaServe,
     /// Any other Jev-compatible endpoint; requires an explicit `endpoint`.
     Jev,
+    /// A local decision model run in-process on tract; requires
+    /// `decision.tract` and `decision.model` instead of an endpoint.
+    #[cfg(feature = "decision-tract")]
+    Tract,
 }
 
 impl DecisionProviderConfig {
@@ -555,14 +654,20 @@ impl DecisionProviderConfig {
             Self::LayaServe => Some("http://127.0.0.1:8000"),
             // No known default for the hosted Jev API.
             Self::Jev => None,
+            // In-process: there is no endpoint.
+            #[cfg(feature = "decision-tract")]
+            Self::Tract => None,
         }
     }
 
-    /// The provider's default API-key environment variable name.
+    /// The provider's default API-key environment variable name; empty for
+    /// the in-process backend, which reads no credentials.
     fn default_api_key_env(self) -> &'static str {
         match self {
             Self::LayaServe => "LAYA_API_KEY",
             Self::Jev => "JEV_API_KEY",
+            #[cfg(feature = "decision-tract")]
+            Self::Tract => "",
         }
     }
 }
@@ -709,22 +814,34 @@ impl Config {
                 reason: "configuration: decision.max_input_tokens must be >= 1".to_string(),
             });
         }
-        if self.decision.enabled && self.decision.endpoint().is_none() {
-            return Err(crate::error::Error::Validation {
-                reason:
-                    "configuration: decision.endpoint is required when decision.enabled is set \
-                         and the provider has no default (provider `jev`)"
-                        .to_string(),
-            });
+        // The endpoint rules cover the HTTP providers; tract runs in-process
+        // against artifacts on disk and has its own requirements instead.
+        #[cfg(feature = "decision-tract")]
+        if self.decision.enabled && self.decision.provider == DecisionProviderConfig::Tract {
+            self.decision.tract_selection()?;
         }
-        if let Some(endpoint) = self.decision.endpoint()
-            && !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
-        {
-            return Err(crate::error::Error::Validation {
-                reason: format!(
-                    "configuration: decision.endpoint must be an http(s) URL, not `{endpoint}`"
-                ),
-            });
+        #[cfg(feature = "decision-tract")]
+        let endpoint_backed = self.decision.provider != DecisionProviderConfig::Tract;
+        #[cfg(not(feature = "decision-tract"))]
+        let endpoint_backed = true;
+        if endpoint_backed {
+            if self.decision.enabled && self.decision.endpoint().is_none() {
+                return Err(crate::error::Error::Validation {
+                    reason:
+                        "configuration: decision.endpoint is required when decision.enabled is set \
+                         and the provider has no default (provider `jev`)"
+                            .to_string(),
+                });
+            }
+            if let Some(endpoint) = self.decision.endpoint()
+                && !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            {
+                return Err(crate::error::Error::Validation {
+                    reason: format!(
+                        "configuration: decision.endpoint must be an http(s) URL, not `{endpoint}`"
+                    ),
+                });
+            }
         }
         for name in self.trust.keys() {
             if !crate::bundle::is_safe_bundle_name(name) {
@@ -1736,6 +1853,105 @@ mod tests {
         assert_eq!(config.decision.timeout_ms, 5000);
         assert_eq!(config.decision.model.as_deref(), Some("typed-decisions"));
         assert_eq!(config.decision.max_input_tokens, 2048);
+    }
+
+    #[cfg(feature = "decision-tract")]
+    #[test]
+    fn decision_tract_section_parses_without_an_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("argosy.bml"),
+            r#"
+            decision {
+                enabled = true
+                provider = "tract"
+                model = "laya"
+                max_input_tokens = 512
+                tract {
+                    models_dir = "~/models"
+                    runtime = "auto"
+                    decision_models {
+                        "laya" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
+                    }
+                }
+            }
+            "#,
+        );
+        let config = load(&tmp.path().join("argosy"));
+        let decision = &config.decision;
+        assert!(decision.enabled);
+        assert_eq!(decision.provider, DecisionProviderConfig::Tract);
+        assert_eq!(decision.model.as_deref(), Some("laya"));
+        assert_eq!(decision.max_input_tokens, 512);
+        // In-process: no endpoint to resolve, none required.
+        assert_eq!(decision.endpoint(), None);
+        assert_eq!(decision.api_key_env(), "");
+        let tract = decision.tract.as_ref().unwrap();
+        assert_eq!(tract.models_dir.as_deref(), Some(Path::new("~/models")));
+        assert_eq!(tract.runtime, animist::provider::tract::TractRuntime::Auto);
+        let entry = &tract.decision_models["laya"];
+        assert_eq!(entry.artifact, PathBuf::from("laya-onnx"));
+        assert_eq!(entry.tokenizer, PathBuf::from("laya-onnx/tokenizer.json"));
+        assert_eq!(decision.tract_selection().unwrap().1, "laya");
+    }
+
+    #[cfg(feature = "decision-tract")]
+    #[test]
+    fn decision_tract_validation_requires_block_model_and_entry() {
+        let mut config = Config::default();
+        config.decision.provider = DecisionProviderConfig::Tract;
+        config.decision.enabled = true;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("decision.tract is required"),
+            "{err}"
+        );
+
+        // A disabled tract provider is inert: nothing is required of it.
+        config.decision.enabled = false;
+        assert!(config.validate().is_ok());
+        config.decision.enabled = true;
+
+        let mut tract = DecisionTractConfig::default();
+        tract.decision_models.insert(
+            "laya".to_string(),
+            TractDecisionModelConfig {
+                artifact: "laya-onnx".into(),
+                tokenizer: "laya-onnx/tokenizer.json".into(),
+            },
+        );
+        config.decision.tract = Some(tract);
+        let err = config.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("decision.model is required"), "{msg}");
+        assert!(msg.contains("laya"), "lists the configured entries: {msg}");
+
+        config.decision.model = Some("nope".into());
+        let err = config.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("`nope`"), "{msg}");
+        assert!(msg.contains("laya"), "{msg}");
+
+        config.decision.model = Some("laya".into());
+        assert!(config.validate().is_ok());
+        // The endpoint keys are ignored for tract, scheme checks included.
+        config.decision.endpoint = Some("ftp://ignored".into());
+        assert!(config.validate().is_ok());
+        // The library-facing check is independent of `enabled`.
+        config.decision.enabled = false;
+        assert!(config.decision.tract_selection().is_ok());
+        config.decision.model = None;
+        assert!(config.decision.tract_selection().is_err());
+
+        // Unknown keys inside an entry are refused rather than ignored.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("argosy.bml"),
+            r#"
+            decision { tract { decision_models { "laya" { artifact = "a"  tokenizer = "t"  onnx = "x" } } } }
+            "#,
+        );
+        assert!(Config::load_from(Some(&tmp.path().join("argosy"))).is_err());
     }
 
     #[test]

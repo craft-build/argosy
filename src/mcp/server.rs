@@ -140,10 +140,10 @@ fn server_instructions(toolsets: Toolsets) -> String {
     let mut text = INSTRUCTIONS_BASE.to_string();
     #[cfg(feature = "decision")]
     text.push_str(
-        " When a Jev-compatible decision endpoint is enabled in user configuration \
-         (`decision { ... }`), the `ask` tool augments hybrid retrieval (BM25 and vector \
-         similarity fused by reciprocal rank fusion) by asking the \
-         endpoint which retrieved concept answers a question, returning the selection with \
+        " When a decision provider — a Jev-compatible endpoint or a local tract model — is \
+         enabled in user configuration (`decision { ... }`), the `ask` tool augments hybrid \
+         retrieval (BM25 and vector similarity fused by reciprocal rank fusion) by asking the \
+         provider which retrieved concept answers a question, returning the selection with \
          its calibrated confidence.",
     );
     #[cfg(feature = "code-tools")]

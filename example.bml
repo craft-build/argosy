@@ -184,24 +184,46 @@ trust {
     # "acme-shared" = "machine-confirmed"
 }
 
-# The optional Jev-compatible decision endpoint behind `ask`. When
-# disabled, decision-backed features degrade to retrieval only.
+# The optional decision layer behind `ask`: a Jev-compatible endpoint or a
+# local tract model run in-process. When disabled, decision-backed features
+# degrade to retrieval only.
 decision {
     enabled = false
-    # Endpoint family: "laya-serve" (local server, default endpoint
-    # http://127.0.0.1:8000 and key env LAYA_API_KEY) or "jev" (any other
-    # Jev-compatible endpoint; requires an explicit `endpoint`).
+    # Backend: "laya-serve" (local server, default endpoint
+    # http://127.0.0.1:8000 and key env LAYA_API_KEY), "jev" (any other
+    # Jev-compatible endpoint; requires an explicit `endpoint`), or "tract"
+    # (a decision model run in-process; see the `tract` block below).
     provider = "laya-serve"
-    # Base URL; unset uses the provider's default.
+    # Base URL; unset uses the provider's default. Ignored for "tract".
     endpoint = "http://127.0.0.1:8000"
     # Name of the environment variable holding the bearer token — never the
-    # secret itself. Unset uses the provider's default (>= 1 ms).
+    # secret itself. Unset uses the provider's default (>= 1 ms). Ignored
+    # for "tract".
     api_key_env = "LAYA_API_KEY"
-    # Per-request timeout in milliseconds.
+    # Per-request timeout in milliseconds (endpoint providers only: a tract
+    # graph compile or forward pass cannot be interrupted).
     timeout_ms = 3000
-    # Optional checkpoint/model passthrough honored by servers that support it.
+    # Optional checkpoint/model passthrough honored by servers that support
+    # it. For "tract" it is required: the `decision_models` key to run.
     # model = "english"
     # Approximate input-token budget for one request; over-budget requests
     # are trimmed before sending (a heuristic estimate, not a tokenizer).
     max_input_tokens = 512
+
+    # The in-process backend, mirroring `index.embedding.tract`; required
+    # when `provider = "tract"`, otherwise ignored. argosy downloads
+    # nothing for it (no decision model has been published): each entry
+    # points at a directory you exported holding `readout.json` plus
+    # `model.onnx` (or `model.nnef.tgz`), and the `tokenizer.json` its
+    # labels resolve with. Artifacts load and compile on first use.
+    # tract {
+    #     # Base directory for relative artifact paths; a leading `~`
+    #     # expands to the home directory.
+    #     # models_dir = "~/models"
+    #     # Execution backend, as in `index.embedding.tract`.
+    #     runtime = "auto"
+    #     decision_models {
+    #         "laya" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
+    #     }
+    # }
 }

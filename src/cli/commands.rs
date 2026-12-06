@@ -1144,6 +1144,20 @@ fn truncate_at(text: &str, width: usize) -> String {
     }
 }
 
+/// What the MCP startup line names for the decision layer: the endpoint,
+/// or the in-process tract model (`tract/<model>`).
+#[cfg(all(feature = "mcp", feature = "default-index", feature = "decision"))]
+fn decision_target(decision: &argosy::config::DecisionConfig) -> String {
+    #[cfg(feature = "decision-tract")]
+    if decision.provider == argosy::config::DecisionProviderConfig::Tract {
+        return format!(
+            "provider tract/{} (in-process)",
+            decision.model.as_deref().unwrap_or("<none>")
+        );
+    }
+    format!("endpoint {}", decision.endpoint().unwrap_or("<none>"))
+}
+
 #[cfg(all(feature = "mcp", feature = "default-index"))]
 pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<ExitCode> {
     use std::sync::Arc;
@@ -1216,7 +1230,7 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
     #[allow(unused_mut)]
     let mut state = McpState::new(factory)
         .with_session_limits(config.session.project_ttl(), config.session.project_max);
-    // The decision endpoint is process-global and shared by every session;
+    // The decision provider is process-global and shared by every session;
     // disabled unless configured.
     #[cfg(feature = "decision")]
     {
@@ -1224,8 +1238,8 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
         state = state.with_decision(Arc::from(provider));
         if config.decision.enabled {
             eprintln!(
-                "argosy mcp: decision endpoint {} enabled (advisory, fail-open)",
-                config.decision.endpoint().unwrap_or("<none>")
+                "argosy mcp: decision {} enabled (advisory, fail-open)",
+                decision_target(&config.decision)
             );
         }
     }

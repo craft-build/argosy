@@ -329,7 +329,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                 query: params.query,
                 mode: "search",
                 selected: None,
-                note: Some("decision endpoint disabled; returning embedding hits only".to_string()),
+                note: Some("decision provider disabled; returning embedding hits only".to_string()),
                 candidates,
             });
         }
@@ -386,7 +386,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                         mode: "search",
                         selected: None,
                         note: Some(
-                            "decision endpoint found no document answering the question"
+                            "decision provider found no document answering the question"
                                 .to_string(),
                         ),
                         candidates,
@@ -396,7 +396,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                         mode: "search",
                         selected: None,
                         note: Some(format!(
-                            "decision endpoint returned an unknown option `{label}`"
+                            "decision provider returned an unknown option `{label}`"
                         )),
                         candidates,
                     }),
@@ -408,7 +408,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                 mode: "search",
                 selected: None,
                 note: Some(format!(
-                    "decision endpoint unavailable; returning embedding hits: {err}"
+                    "decision provider unavailable; returning embedding hits: {err}"
                 )),
                 candidates,
             }),

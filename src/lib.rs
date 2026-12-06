@@ -13,6 +13,9 @@ pub mod context;
 #[cfg(feature = "decision")]
 pub mod decision;
 pub mod error;
+// Both animist-backed features bring `dep:tokio` for the shared executor.
+#[cfg(any(feature = "default-index", feature = "decision-tract"))]
+pub(crate) mod executor;
 pub mod harness;
 mod hash;
 pub mod index;
