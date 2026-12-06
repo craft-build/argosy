@@ -286,6 +286,37 @@ pub(super) struct ReviewerArgs {
     pub(super) force: bool,
 }
 
+/// The built-in decision models `decision.model` can name by preset.
+#[cfg(feature = "decision-tract")]
+#[derive(Args)]
+pub(super) struct ModelsArgs {
+    #[command(subcommand)]
+    pub(super) verb: ModelsVerb,
+}
+
+#[cfg(feature = "decision-tract")]
+#[derive(Subcommand)]
+pub(super) enum ModelsVerb {
+    /// List the built-in decision models and whether they are downloaded.
+    List,
+    /// Download a built-in decision model into the cache (`laya` is
+    /// ~1.7 GB), check every file against its pinned SHA-256, then compile
+    /// it and run one sample decision so a broken artifact fails here, not
+    /// at the first `ask`.
+    Pull(ModelsPullArgs),
+}
+
+#[cfg(feature = "decision-tract")]
+#[derive(Args)]
+pub(super) struct ModelsPullArgs {
+    /// The model to pull: a name from `argosy models list`.
+    pub(super) name: String,
+
+    /// Skip compiling the graph and running the sample decision.
+    #[arg(long)]
+    pub(super) no_verify: bool,
+}
+
 /// CLI-only selector for the four reserved namespaces (clap-parseable;
 /// custom namespaces are not addressable here).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -1234,14 +1234,32 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
     // disabled unless configured.
     #[cfg(feature = "decision")]
     {
-        let provider = argosy::decision::provider_from_config(&config.decision)?;
+        let provider = match argosy::decision::provider_from_config(&config.decision) {
+            Ok(provider) => {
+                if config.decision.enabled {
+                    eprintln!(
+                        "argosy mcp: decision {} enabled (advisory, fail-open)",
+                        decision_target(&config.decision)
+                    );
+                }
+                provider
+            }
+            // A preset that was never pulled must not take the server down:
+            // decisions fail open to search, and each `ask` carries the pull
+            // hint, until the model is fetched and the server restarted.
+            #[cfg(feature = "decision-tract")]
+            Err(Error::ModelNotDownloaded { model, cache }) => {
+                let stand_in = argosy::decision::preset::NotDownloaded::new(model, cache);
+                eprintln!(
+                    "argosy mcp: decision {} not ready (advisory, fail-open): {}",
+                    decision_target(&config.decision),
+                    stand_in.reason()
+                );
+                Box::new(stand_in) as Box<dyn argosy::decision::DecisionProvider>
+            }
+            Err(err) => return Err(err),
+        };
         state = state.with_decision(Arc::from(provider));
-        if config.decision.enabled {
-            eprintln!(
-                "argosy mcp: decision {} enabled (advisory, fail-open)",
-                decision_target(&config.decision)
-            );
-        }
     }
     // Code tools are confined to the spawn workspace unless the user opts out.
     #[cfg(feature = "code-tools")]
@@ -1507,6 +1525,99 @@ pub(super) fn cmd_config(out: &Output, _args: &ConfigArgs, config: &Config) -> R
             config.session.review_ttl_secs,
             config.session.review_max
         ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The built-in decision models: `argosy models list` and `models pull`.
+#[cfg(feature = "decision-tract")]
+pub(super) fn cmd_models(out: &Output, config: &Config, args: &ModelsArgs) -> Result<ExitCode> {
+    match &args.verb {
+        ModelsVerb::List => cmd_models_list(out),
+        ModelsVerb::Pull(args) => cmd_models_pull(out, config, args),
+    }
+}
+
+#[cfg(feature = "decision-tract")]
+fn cmd_models_list(out: &Output) -> Result<ExitCode> {
+    use argosy::decision::preset;
+
+    let cache = preset::cache_dir()?;
+    let models = preset::list(&cache);
+    if out.json {
+        out.json(&models)?;
+    } else {
+        out.note(&format!("decision model cache: {}", cache.display()));
+        for model in &models {
+            let status = model.path.as_deref().map_or_else(
+                || "not downloaded".to_string(),
+                |path| format!("downloaded {}", path.display()),
+            );
+            out.note(&format!(
+                "{}  family {}  {}@{}  {}  {}",
+                model.name,
+                model.family,
+                model.repo,
+                preset::short_revision(model.revision),
+                preset::approx_size(model.size_bytes),
+                status
+            ));
+        }
+        out.note("fetch one with `argosy models pull <name>`; select it with decision.model");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(feature = "decision-tract")]
+fn cmd_models_pull(out: &Output, config: &Config, args: &ModelsPullArgs) -> Result<ExitCode> {
+    use argosy::decision::preset::{self, Preset};
+
+    let preset = Preset::from_name(&args.name)?;
+    let cache = preset::cache_dir()?;
+    // Progress is stderr, like every diagnostic; `-q` silences it.
+    let quiet = out.quiet;
+    let report = preset::pull(
+        &cache,
+        preset,
+        config.decision.tract_runtime(),
+        !args.no_verify,
+        move |line| {
+            if !quiet {
+                eprintln!("{line}");
+            }
+        },
+    )?;
+    if out.json {
+        out.json(&report)?;
+    } else if report.already_downloaded {
+        out.note(&format!(
+            "already downloaded: {} at {}",
+            preset.name(),
+            report.path.display()
+        ));
+    } else {
+        out.note(&format!(
+            "pulled {} ({}@{}) to {}",
+            preset.name(),
+            preset.repo_id(),
+            preset::short_revision(&report.revision),
+            report.path.display()
+        ));
+        if let Some(sample) = &report.sample {
+            out.note(&format!(
+                "verified on {} in {:.1} s; sample decision: {} ({:.2})",
+                preset::runtime_name(report.runtime),
+                report.compile_ms as f64 / 1000.0,
+                sample.choice,
+                sample.confidence
+            ));
+            out.note(&format!(
+                "select it with `decision {{ provider = \"tract\"  model = \"{}\" }}`",
+                preset.name()
+            ));
+        } else {
+            out.note("not verified (--no-verify); the first decision compiles the graph");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

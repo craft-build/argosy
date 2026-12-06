@@ -10,5 +10,7 @@ mod help;
 mod imports;
 mod index;
 mod init_validate;
+#[cfg(feature = "decision-tract")]
+mod models;
 mod package;
 mod pull;

@@ -4,6 +4,9 @@
 //! everything operates on, and [`Argosy`], which opens and validates a bundle.
 
 pub mod bundle;
+// Both animist-backed features cache fetched models under the same root.
+#[cfg(any(feature = "default-index", feature = "decision-tract"))]
+mod cache_dir;
 pub mod catalog;
 #[cfg(feature = "code-tools")]
 pub mod codetools;

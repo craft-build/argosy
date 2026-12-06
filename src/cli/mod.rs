@@ -46,6 +46,9 @@ enum Command {
     Agent(AgentArgs),
     Mcp(McpArgs),
     Config(ConfigArgs),
+    /// Fetch the built-in decision models for `decision.model`.
+    #[cfg(feature = "decision-tract")]
+    Models(ModelsArgs),
 }
 
 mod args;
@@ -110,6 +113,8 @@ fn cmd_result(out: &Output, config: &Config, command: &Command) -> Result<ExitCo
         Command::Agent(args) => cmd_agent(out, args),
         Command::Mcp(args) => cmd_mcp(out, config, args),
         Command::Config(args) => cmd_config(out, args, config),
+        #[cfg(feature = "decision-tract")]
+        Command::Models(args) => cmd_models(out, config, args),
     }
 }
 

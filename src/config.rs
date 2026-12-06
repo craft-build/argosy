@@ -78,11 +78,15 @@
 //!     timeout_ms = 3000
 //!     model = "english"                  // optional passthrough
 //!     max_input_tokens = 512             // trim over-budget requests (estimated)
-//!     # Or decide in-process on a local tract model; the endpoint keys above
-//!     # are then ignored and `model` selects the `decision_models` entry:
-//!     # provider = "tract"
+//!     # Or decide in-process on a tract model; the endpoint keys above
+//!     # are then ignored and `model` names the model: a built-in preset
+//!     # (fetched once by `argosy models pull laya`, ~1.7 GB; `tract` is
+//!     # then optional and only its `runtime` is read) —
+//!     # provider = "tract"  model = "laya"
+//!     # tract { runtime = "auto" }
+//!     # — or a `decision_models` entry you exported:
 //!     # tract { models_dir = "~/models"  runtime = "auto"
-//!     #         decision_models { "laya" { artifact = "laya-onnx"
+//!     #         decision_models { "mine" { artifact = "laya-onnx"
 //!     #                                   tokenizer = "laya-onnx/tokenizer.json" } } }
 //! }
 //! ```
@@ -94,6 +98,11 @@ use std::path::{Path, PathBuf};
 use barkml::{Loader, StandardLoader};
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::ResultExt;
+
+#[cfg(feature = "decision-tract")]
+use crate::decision::preset::{self, Preset};
+#[cfg(feature = "decision-tract")]
+use animist::provider::tract::TractRuntime;
 
 /// Deserializes a `usize` from any BarkML integer: plain literals lex as
 /// signed (`5`), suffixed ones as unsigned (`5u64`).
@@ -501,8 +510,9 @@ pub struct DecisionConfig {
     #[serde(deserialize_with = "flex_uint")]
     pub timeout_ms: usize,
     /// Checkpoint/model passthrough honored by servers that support it;
-    /// for `provider = "tract"`, the `decision.tract.decision_models` entry
-    /// to run (required).
+    /// for `provider = "tract"`, the model to run (required): a
+    /// `decision.tract.decision_models` key or a built-in preset name such
+    /// as `laya` (fetched by `argosy models pull laya`).
     pub model: Option<String>,
     /// Approximate input-token budget for one decision request.
     ///
@@ -510,7 +520,9 @@ pub struct DecisionConfig {
     /// heuristic, not a tokenizer.
     #[serde(deserialize_with = "flex_uint")]
     pub max_input_tokens: usize,
-    /// The in-process tract backend; required when `provider = "tract"`.
+    /// The in-process tract backend; required when `provider = "tract"`
+    /// selects a `decision_models` entry. Optional for a built-in preset,
+    /// whose artifact argosy fetches itself: then only `runtime` is read.
     #[cfg(feature = "decision-tract")]
     pub tract: Option<DecisionTractConfig>,
 }
@@ -552,41 +564,146 @@ impl DecisionConfig {
         std::time::Duration::from_millis(self.timeout_ms as u64)
     }
 
-    /// The tract selection a `provider = "tract"` configuration names: the
-    /// `decision.tract` block and the `decision_models` key `model` selects.
-    ///
-    /// [`Config::validate`] applies this to an enabled configuration; the
-    /// provider's constructor applies it regardless, so library callers get
-    /// the same messages.
+    /// The tract runtime a preset runs and verifies on: `decision.tract.runtime`
+    /// when configured, else `auto`. (`argosy models pull` uses it too.)
     #[cfg(feature = "decision-tract")]
-    pub(crate) fn tract_selection(&self) -> Result<(&DecisionTractConfig, &str)> {
-        let tract = self
-            .tract
+    pub fn tract_runtime(&self) -> TractRuntime {
+        self.tract
             .as_ref()
-            .ok_or_else(|| crate::error::Error::Validation {
-                reason: "configuration: decision.tract is required when provider is tract"
-                    .to_string(),
-            })?;
-        let configured = listing(tract.decision_models.keys());
-        let model = self
-            .model
-            .as_deref()
-            .ok_or_else(|| crate::error::Error::Validation {
-                reason: format!(
-                    "configuration: decision.model is required when provider is tract (selects a \
-                 decision_models entry; configured: {configured})"
-                ),
-            })?;
-        if !tract.decision_models.contains_key(model) {
+            .map_or(TractRuntime::Auto, |tract| tract.runtime)
+    }
+
+    /// Which tract model the configuration selects, from configuration
+    /// alone: a `decision_models` key `model` names, or a built-in preset.
+    ///
+    /// [`Config::validate`] applies this to an enabled configuration, so a
+    /// preset that has not been pulled yet is still a valid configuration.
+    #[cfg(feature = "decision-tract")]
+    pub(crate) fn tract_model(&self) -> Result<TractModel<'_>> {
+        let tract = self.tract.as_ref();
+        if tract.is_none() && self.model.is_none() {
             return Err(crate::error::Error::Validation {
                 reason: format!(
-                    "configuration: decision.model `{model}` is not a decision.tract.decision_models \
-                     entry (configured: {configured})"
+                    "configuration: decision.tract is required when provider is tract, unless \
+                 decision.model names a built-in preset (presets: {})",
+                    Preset::listing()
                 ),
             });
         }
-        Ok((tract, model))
+        let configured = listing(
+            tract
+                .into_iter()
+                .flat_map(|tract| tract.decision_models.keys()),
+        );
+        let Some(model) = self.model.as_deref() else {
+            return Err(crate::error::Error::Validation {
+                reason: format!(
+                    "configuration: decision.model is required when provider is tract (selects a \
+                 decision_models entry or a built-in preset; configured: {configured}; \
+                 presets: {})",
+                    Preset::listing()
+                ),
+            });
+        };
+        if let Some(tract) = tract
+            && tract.decision_models.contains_key(model)
+        {
+            return Ok(TractModel::Configured { tract, model });
+        }
+        if let Ok(preset) = preset::Preset::from_name(model) {
+            return Ok(TractModel::Preset {
+                runtime: self.tract_runtime(),
+                preset,
+            });
+        }
+        Err(crate::error::Error::Validation {
+            reason: format!(
+                "configuration: decision.model `{model}` is not a decision.tract.decision_models \
+                 entry (configured: {configured}; presets: {})",
+                Preset::listing()
+            ),
+        })
     }
+
+    /// The selection a `provider = "tract"` configuration names, with a
+    /// preset resolved to its artifact on disk.
+    ///
+    /// [`Config::validate`] does not come here (cache state is not
+    /// configuration); the provider's constructor does, so library callers
+    /// get the same [`crate::error::Error::ModelNotDownloaded`] as the CLI.
+    #[cfg(feature = "decision-tract")]
+    pub(crate) fn tract_selection(&self) -> Result<TractSelection> {
+        match self.tract_model()? {
+            TractModel::Configured { tract, model } => Ok(TractSelection {
+                tract: tract.clone(),
+                model: model.to_string(),
+            }),
+            TractModel::Preset { runtime, preset } => {
+                let cache = preset::cache_dir()?;
+                Ok(TractSelection::preset(
+                    &preset::resolve(&cache, preset)?,
+                    preset,
+                    runtime,
+                ))
+            }
+        }
+    }
+}
+
+/// The tract model a `provider = "tract"` configuration selects, resolved:
+/// the tract block animist is configured from (holding the selected entry)
+/// and the key animist knows that entry by.
+#[cfg(feature = "decision-tract")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TractSelection {
+    /// `decision.tract` as written for a configured entry; for a preset, a
+    /// synthesized block holding the preset's artifact alone.
+    pub(crate) tract: DecisionTractConfig,
+    /// The selected entry's key in `tract.decision_models`.
+    pub(crate) model: String,
+}
+
+#[cfg(feature = "decision-tract")]
+impl TractSelection {
+    /// The selection for a built-in preset's artifact directory: the entry
+    /// alone, under the preset's name, with absolute paths (no `models_dir`).
+    pub(crate) fn preset(artifact: &Path, preset: Preset, runtime: TractRuntime) -> Self {
+        let mut decision_models = std::collections::BTreeMap::new();
+        decision_models.insert(
+            preset.name().to_string(),
+            TractDecisionModelConfig {
+                artifact: artifact.to_path_buf(),
+                tokenizer: artifact.join(preset.tokenizer()),
+            },
+        );
+        Self {
+            tract: DecisionTractConfig {
+                models_dir: None,
+                runtime,
+                decision_models,
+            },
+            model: preset.name().to_string(),
+        }
+    }
+}
+
+/// How a `provider = "tract"` configuration names its model: configuration
+/// alone, nothing on disk. [`Config::validate`] accepts a preset it has
+/// never pulled; the provider constructor is where the cache is consulted.
+#[cfg(feature = "decision-tract")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TractModel<'a> {
+    /// A `decision.tract.decision_models` key.
+    Configured {
+        tract: &'a DecisionTractConfig,
+        model: &'a str,
+    },
+    /// A built-in preset ([`crate::decision::preset`]), on the configured
+    /// runtime.
+    Preset {
+        runtime: TractRuntime,
+        preset: Preset,
+    },
 }
 
 /// `decision.tract`: the in-process decision backend, mirroring
@@ -602,8 +719,8 @@ pub struct DecisionTractConfig {
     /// Execution backend handed to tract.
     pub runtime: animist::provider::tract::TractRuntime,
     /// Decision artifact entries, keyed by the `decision.model` that
-    /// selects them. argosy downloads nothing: the artifacts are the
-    /// user's to export.
+    /// selects them: directories the user exported. Built-in presets need
+    /// no entry — `decision.model` names them directly.
     pub decision_models: std::collections::BTreeMap<String, TractDecisionModelConfig>,
 }
 
@@ -641,8 +758,9 @@ pub enum DecisionProviderConfig {
     LayaServe,
     /// Any other Jev-compatible endpoint; requires an explicit `endpoint`.
     Jev,
-    /// A local decision model run in-process on tract; requires
-    /// `decision.tract` and `decision.model` instead of an endpoint.
+    /// A local decision model run in-process on tract; `decision.model`
+    /// replaces the endpoint — a `decision.tract.decision_models` entry or
+    /// a built-in preset.
     #[cfg(feature = "decision-tract")]
     Tract,
 }
@@ -815,10 +933,11 @@ impl Config {
             });
         }
         // The endpoint rules cover the HTTP providers; tract runs in-process
-        // against artifacts on disk and has its own requirements instead.
+        // against artifacts on disk and has its own requirements instead —
+        // configuration only, so a preset still to be pulled validates.
         #[cfg(feature = "decision-tract")]
         if self.decision.enabled && self.decision.provider == DecisionProviderConfig::Tract {
-            self.decision.tract_selection()?;
+            self.decision.tract_model()?;
         }
         #[cfg(feature = "decision-tract")]
         let endpoint_backed = self.decision.provider != DecisionProviderConfig::Tract;
@@ -1892,7 +2011,110 @@ mod tests {
         let entry = &tract.decision_models["laya"];
         assert_eq!(entry.artifact, PathBuf::from("laya-onnx"));
         assert_eq!(entry.tokenizer, PathBuf::from("laya-onnx/tokenizer.json"));
-        assert_eq!(decision.tract_selection().unwrap().1, "laya");
+        let selection = decision.tract_selection().unwrap();
+        assert_eq!(selection.model, "laya");
+        assert_eq!(
+            selection.tract.models_dir.as_deref(),
+            Some(Path::new("~/models"))
+        );
+        assert_eq!(
+            selection.tract.decision_models.len(),
+            1,
+            "every configured entry, as today"
+        );
+    }
+
+    #[cfg(feature = "decision-tract")]
+    #[test]
+    fn decision_tract_accepts_a_preset_with_no_block_and_no_pull() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("argosy");
+        write(
+            &path.join("argosy.bml"),
+            r#"
+            decision { enabled = true  provider = "tract"  model = "laya" }
+            "#,
+        );
+        let config = load(&path);
+        // Validation is configuration only: nothing has been pulled, and it
+        // never looks (the cache is consulted by the provider constructor).
+        assert!(config.validate().is_ok());
+        assert_eq!(config.decision.tract, None);
+        assert_eq!(
+            config.decision.tract_model().unwrap(),
+            TractModel::Preset {
+                runtime: TractRuntime::Auto,
+                preset: Preset::Laya,
+            }
+        );
+
+        // A block still contributes its runtime; its other keys are ignored.
+        write(
+            &path.join("argosy.bml"),
+            r#"
+            decision {
+                enabled = true  provider = "tract"  model = "laya"
+                tract { runtime = "cpu"  models_dir = "~/ignored" }
+            }
+            "#,
+        );
+        let config = load(&path);
+        assert_eq!(
+            config.decision.tract_model().unwrap(),
+            TractModel::Preset {
+                runtime: TractRuntime::Cpu,
+                preset: Preset::Laya,
+            }
+        );
+
+        // A configured entry of the same name as a preset wins: the user's
+        // own artifact, not the download.
+        write(
+            &path.join("argosy.bml"),
+            r#"
+            decision {
+                enabled = true  provider = "tract"  model = "laya"
+                tract { decision_models { "laya" { artifact = "a"  tokenizer = "t" } } }
+            }
+            "#,
+        );
+        let config = load(&path);
+        let TractModel::Configured { tract, model } = config.decision.tract_model().unwrap() else {
+            panic!("a configured entry is selected over the preset");
+        };
+        assert_eq!(tract.decision_models[model].artifact, PathBuf::from("a"));
+    }
+
+    #[cfg(feature = "decision-tract")]
+    #[test]
+    fn decision_tract_errors_list_both_configured_entries_and_presets() {
+        let mut config = Config::default();
+        config.decision.provider = DecisionProviderConfig::Tract;
+        config.decision.enabled = true;
+        config.decision.model = Some("nope".into());
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(
+            msg.contains("`nope` is not a decision.tract.decision_models entry"),
+            "{msg}"
+        );
+        assert!(msg.contains("configured: none; presets: laya"), "{msg}");
+
+        let mut tract = DecisionTractConfig::default();
+        tract.decision_models.insert(
+            "mine".into(),
+            TractDecisionModelConfig {
+                artifact: "a".into(),
+                tokenizer: "t".into(),
+            },
+        );
+        config.decision.tract = Some(tract);
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("configured: mine; presets: laya"), "{msg}");
+
+        config.decision.model = None;
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("decision.model is required"), "{msg}");
+        assert!(msg.contains("configured: mine; presets: laya"), "{msg}");
     }
 
     #[cfg(feature = "decision-tract")]

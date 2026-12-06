@@ -1,10 +1,11 @@
 //! The in-process decision backend: animist's tract `DeciderProvider` running
-//! user-supplied artifacts behind argosy's sync [`DecisionProvider`].
+//! decision artifacts behind argosy's sync [`DecisionProvider`].
 //!
-//! argosy downloads nothing for it — no decision model has been published
-//! yet — so `decision.tract.decision_models` points at directories the user
-//! exported. Artifacts load and compile on first use; `decision.timeout_ms`
-//! does not apply (tract cannot interrupt a forward pass).
+//! The artifact is either a [`crate::decision::preset`] argosy fetched into
+//! its cache or a directory the user exported through
+//! `decision.tract.decision_models`. Either way it loads and compiles on
+//! first use; `decision.timeout_ms` does not apply (tract cannot interrupt a
+//! forward pass).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,7 +19,7 @@ use animist::provider::{
 use serde_json::json;
 
 use super::{DecisionProvider, DecisionRequest, DecisionResponse, Question, Usage, fit};
-use crate::config::{DecisionConfig, DecisionTractConfig};
+use crate::config::{DecisionConfig, DecisionTractConfig, TractSelection};
 use crate::error::{Error, Result};
 
 /// A blocking client for a local decision model, run in-process on tract.
@@ -40,19 +41,27 @@ impl fmt::Debug for TractDecider {
 }
 
 impl TractDecider {
-    /// Builds the decider from configuration. Artifacts load on the first
-    /// [`decide`](DecisionProvider::decide), so only the configuration
-    /// itself can fail here.
+    /// Builds the decider from configuration. A preset `decision.model`
+    /// names must already be on disk ([`Error::ModelNotDownloaded`] names
+    /// the pull); the artifacts themselves load on the first
+    /// [`decide`](DecisionProvider::decide), so nothing else can fail here.
     pub fn new(config: &DecisionConfig) -> Result<Self> {
-        let (tract, model) = config.tract_selection()?;
-        Ok(Self {
-            provider: DeciderProvider::new(Tract::new(tract_config(tract))),
+        Ok(Self::from_selection(
+            config.tract_selection()?,
+            config.max_input_tokens,
+        ))
+    }
+
+    /// The decider over an already-resolved selection.
+    pub(crate) fn from_selection(selection: TractSelection, max_input_tokens: usize) -> Self {
+        Self {
+            provider: DeciderProvider::new(Tract::new(tract_config(&selection.tract))),
             model: DeciderModel {
-                id: model.to_string(),
+                id: selection.model,
                 provider: "tract".to_string(),
             },
-            max_input_tokens: config.max_input_tokens,
-        })
+            max_input_tokens,
+        }
     }
 }
 
@@ -212,6 +221,7 @@ mod tests {
     use animist::provider::tract::TractRuntime;
 
     use crate::config::{DecisionProviderConfig, TractDecisionModelConfig};
+    use crate::decision::preset::Preset;
     use crate::decision::{ChoiceResolution, resolve_choice};
 
     fn entry(
@@ -429,6 +439,23 @@ mod tests {
             assert_eq!(built.models_dir, Some(home.join("models")));
             assert_eq!(entry.artifact, home.join("elsewhere/laya-onnx"));
         }
+    }
+
+    #[test]
+    fn a_preset_selection_hands_animist_one_absolute_entry() {
+        let dir = Path::new("/cache/argosy/decision/laya/rev");
+        let selection = TractSelection::preset(dir, Preset::Laya, TractRuntime::Cpu);
+        let built = tract_config(&selection.tract);
+        assert_eq!(built.models_dir, None, "nothing to resolve against");
+        assert_eq!(built.runtime, TractRuntime::Cpu);
+        assert_eq!(built.decision_models.len(), 1);
+        let entry = &built.decision_models["laya"];
+        assert_eq!(entry.artifact, dir);
+        assert_eq!(entry.tokenizer, dir.join("tokenizer/tokenizer.json"));
+        let decider = TractDecider::from_selection(selection, 256);
+        assert_eq!(decider.model.id, "laya");
+        assert_eq!(decider.max_input_tokens, 256);
+        assert!(decider.is_enabled());
     }
 
     #[test]

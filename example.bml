@@ -185,14 +185,14 @@ trust {
 }
 
 # The optional decision layer behind `ask`: a Jev-compatible endpoint or a
-# local tract model run in-process. When disabled, decision-backed features
+# tract model run in-process. When disabled, decision-backed features
 # degrade to retrieval only.
 decision {
     enabled = false
     # Backend: "laya-serve" (local server, default endpoint
     # http://127.0.0.1:8000 and key env LAYA_API_KEY), "jev" (any other
     # Jev-compatible endpoint; requires an explicit `endpoint`), or "tract"
-    # (a decision model run in-process; see the `tract` block below).
+    # (a decision model run in-process; see `model` and the `tract` block).
     provider = "laya-serve"
     # Base URL; unset uses the provider's default. Ignored for "tract".
     endpoint = "http://127.0.0.1:8000"
@@ -204,26 +204,28 @@ decision {
     # graph compile or forward pass cannot be interrupted).
     timeout_ms = 3000
     # Optional checkpoint/model passthrough honored by servers that support
-    # it. For "tract" it is required: the `decision_models` key to run.
-    # model = "english"
+    # it. For "tract" it is required and names the model: a built-in preset
+    # ("laya", fetched once by `argosy models pull laya`, ~1.7 GB into
+    # $ARGOSY_DECISION_CACHE_DIR or the platform cache dir; the `tract`
+    # block below is then optional) or a `decision_models` key.
+    # model = "laya"
     # Approximate input-token budget for one request; over-budget requests
     # are trimmed before sending (a heuristic estimate, not a tokenizer).
     max_input_tokens = 512
 
-    # The in-process backend, mirroring `index.embedding.tract`; required
-    # when `provider = "tract"`, otherwise ignored. argosy downloads
-    # nothing for it (no decision model has been published): each entry
-    # points at a directory you exported holding `readout.json` plus
-    # `model.onnx` (or `model.nnef.tgz`), and the `tokenizer.json` its
-    # labels resolve with. Artifacts load and compile on first use.
+    # The in-process backend, mirroring `index.embedding.tract`. For a
+    # preset only `runtime` is read; for custom entries each one points at
+    # a directory you exported holding `readout.json` plus `model.onnx` (or
+    # `model.nnef.tgz`), and the `tokenizer.json` its labels resolve with.
+    # Artifacts load and compile on first use.
     # tract {
+    #     # Execution backend, as in `index.embedding.tract`.
+    #     runtime = "auto"
     #     # Base directory for relative artifact paths; a leading `~`
     #     # expands to the home directory.
     #     # models_dir = "~/models"
-    #     # Execution backend, as in `index.embedding.tract`.
-    #     runtime = "auto"
     #     decision_models {
-    #         "laya" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
+    #         "mine" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
     #     }
     # }
 }

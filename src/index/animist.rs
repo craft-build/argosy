@@ -29,7 +29,7 @@ use animist::provider::tract::{Pooling, Tract, TractConfig, TractModelConfig, Tr
 use animist::provider::{
     EmbeddingModel, EmbeddingProvider as AnimistBackend, EmbeddingRequest, EmbeddingResponse,
 };
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 
 use crate::config::{Config, RemoteEmbeddingConfig};
 use crate::error::{EmbeddingSnafu, IndexSnafu, IoSnafu, Result};
@@ -511,56 +511,22 @@ fn run_job<T: Send + 'static>(job: Job<T>) -> std::result::Result<T, EmbedFailur
     crate::executor::run(job).map_err(EmbedFailure::Executor)?
 }
 
+/// Why the embedding cache could not be located, when it could not.
+const MISSING_CACHE: &str =
+    "cannot locate the embedding-model cache: set ARGOSY_EMBED_CACHE_DIR, XDG_CACHE_HOME, or HOME";
+
 /// Where the model weights are cached: `$ARGOSY_EMBED_CACHE_DIR` (the legacy
 /// `$FASTEMBED_CACHE_DIR` is still honored), else
 /// `$XDG_CACHE_HOME/argosy/embeddings`, else `~/.cache/argosy/embeddings`
 /// (`AppData\Local` on Windows).
 pub fn model_cache_dir() -> Result<PathBuf> {
-    cache_dir_from(
-        env_cache_dir(),
-        std::env::var_os("XDG_CACHE_HOME"),
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
-    )
+    crate::cache_dir::base(env_cache_dir(), MISSING_CACHE)
+        .map(|base| base.join("argosy").join("embeddings"))
 }
 
 /// The env-var cache override, when set.
 fn env_cache_dir() -> Option<OsString> {
     std::env::var_os("ARGOSY_EMBED_CACHE_DIR").or_else(|| std::env::var_os("FASTEMBED_CACHE_DIR"))
-}
-
-/// Pure core of [`model_cache_dir`], env reads factored out for tests.
-fn cache_dir_from(
-    embed_cache: Option<OsString>,
-    xdg_cache_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Result<PathBuf> {
-    if let Some(dir) = embed_cache
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        return Ok(dir);
-    }
-    let base = xdg_cache_home
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        // `~/.cache` on Unix; on Windows `home` arrives via USERPROFILE
-        // (HOME is unset there) and the per-user cache is AppData\Local.
-        .or_else(|| {
-            home.map(|home| {
-                let home = PathBuf::from(home);
-                if cfg!(windows) {
-                    home.join("AppData").join("Local")
-                } else {
-                    home.join(".cache")
-                }
-            })
-        })
-        .context(IndexSnafu {
-            reason: "cannot locate the embedding-model cache: set ARGOSY_EMBED_CACHE_DIR, \
-                     XDG_CACHE_HOME, or HOME"
-                .to_string(),
-        })?;
-    Ok(base.join("argosy").join("embeddings"))
 }
 
 /// The caller's cache override, or the resolved default, when the caller
@@ -1137,38 +1103,6 @@ mod tests {
                 "embedding drift across batch sizes"
             );
         }
-    }
-
-    #[test]
-    fn cache_dir_precedence_and_fallbacks() {
-        assert_eq!(
-            cache_dir_from(
-                Some("/ec".into()),
-                Some("/xdg".into()),
-                Some("/home".into())
-            )
-            .unwrap(),
-            PathBuf::from("/ec")
-        );
-        assert_eq!(
-            cache_dir_from(None, Some("/xdg".into()), Some("/home".into())).unwrap(),
-            PathBuf::from("/xdg/argosy/embeddings")
-        );
-        assert_eq!(
-            cache_dir_from(None, None, Some("/home".into())).unwrap(),
-            PathBuf::from("/home/.cache/argosy/embeddings")
-        );
-        // Empty strings count as unset (mirrors `global_argosy_dir`).
-        assert_eq!(
-            cache_dir_from(None, Some("".into()), Some("/home".into())).unwrap(),
-            PathBuf::from("/home/.cache/argosy/embeddings")
-        );
-        assert_eq!(
-            cache_dir_from(Some("".into()), None, Some("/home".into())).unwrap(),
-            PathBuf::from("/home/.cache/argosy/embeddings")
-        );
-        // Nothing to derive from: an actionable error, never a CWD-relative cache.
-        assert!(cache_dir_from(None, None, None).is_err());
     }
 
     #[test]

@@ -67,7 +67,12 @@ argosy pull https://github.com/your-org/shared-argosy company-rules
 #    are offline.
 argosy index build
 
-# 4. Serve the MCP server on stdio.
+# 4. (Optional) Fetch the decision model that lets `ask` pick an answer
+#    (~1.7 GB, once, into $ARGOSY_DECISION_CACHE_DIR or the platform cache
+#    dir) and select it with `decision { provider = "tract"  model = "laya" }`.
+argosy models pull laya
+
+# 5. Serve the MCP server on stdio.
 argosy mcp
 ```
 
@@ -194,34 +199,40 @@ All three are fail-open: when decisions are disabled or the provider is
 unavailable, `ask` returns the embedding hits, rules keep their embedding
 order, and findings are recorded unassessed. None of it ever filters or drops
 a finding. argosy ships no model weights for this — the endpoint is the
-user's to run or subscribe to, and the tract artifacts are the user's to
-export.
+user's to run or subscribe to, or the model is fetched on request.
 
 `provider = "tract"` decides in-process instead: a decision model runs on
 [tract](https://github.com/craft-build/animist/blob/main/docs/tract.md#decision-models)
 through animist 0.10, the way `index.embedding.tract` runs embeddings — no
-server, no API key, no endpoint to validate. No decision model has been
-published yet, so there is no preset to download (argosy downloads nothing
-here): `decision.tract.decision_models` points at directories you exported
-yourself — a directory holding `readout.json` plus `model.onnx` (or
-`model.nnef.tgz`), and the `tokenizer.json` it names. `decision.model`
-selects the entry and is required. `decision.timeout_ms` does not apply: a
-graph compile or forward pass cannot be interrupted. Artifacts load and
-compile on first use.
+server, no API key, no endpoint to validate. `decision.model` names the
+model. `laya` is a built-in preset: `argosy models pull laya` fetches it once
+(~1.7 GB from `receptron/laya-onnx`, a pinned ONNX export of
+`convaiinnovations/laya`) into `$ARGOSY_DECISION_CACHE_DIR` (else the
+platform cache dir), checks every file against its pinned SHA-256, compiles
+it, and runs one sample decision, so a broken artifact fails there and not
+at the first `ask`; `argosy models list` shows what is on disk. Until then the configuration still validates: `argosy mcp`
+starts, every decision fails open to search, and the note carries the pull
+command. With a preset the `tract` block is optional — only its `runtime` is
+read. Any other `decision.model` is a `decision.tract.decision_models` entry
+pointing at a directory you exported yourself — `readout.json` plus
+`model.onnx` (or `model.nnef.tgz`), and the `tokenizer.json` it names.
+`decision.timeout_ms` does not apply: a graph compile or forward pass cannot
+be interrupted. Artifacts load and compile on first use.
 
 ```bml
 decision {
     enabled = true
     provider = "tract"                 # laya-serve (default) | jev | tract
-    model = "laya"                     # selects a decision_models entry (required for tract)
+    model = "laya"                     # a built-in preset, or a decision_models entry
     max_input_tokens = 512             # still applied before inference
-    tract {
-        models_dir = "~/models"        # base for relative artifact/tokenizer paths; `~` expands at load
-        runtime = "auto"               # auto | cpu | metal | cuda
-        decision_models {
-            "laya" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
-        }
-    }
+    tract { runtime = "auto" }         # auto | cpu | metal | cuda — all a preset reads
+    # A custom entry instead, selected through `model = "mine"`:
+    # tract {
+    #     models_dir = "~/models"        # base for relative artifact/tokenizer paths; `~` expands at load
+    #     decision_models {
+    #         "mine" { artifact = "laya-onnx"  tokenizer = "laya-onnx/tokenizer.json" }
+    #     }
+    # }
 }
 ```
 
@@ -342,6 +353,8 @@ resolved configuration and `argosy config --json` prints it as JSON.
 | `argosy catalog` | Generate the global catalog of every project slot (markdown; `--json` for machine output, `--write` to `<state>/README.md`, `--redact-home` to rewrite home paths as `~`). |
 | `argosy agent reviewer <harness>` | Install the read-only `reviewer` subagent definition into a harness (`opencode`, `claude`, `kiro-cli`); `--force` replaces an existing one. |
 | `argosy mcp` | Serve argosys over MCP on stdio; every tool call selects its project with `cwd` (no argosy needed at startup), sessions open lazily and are cached under a TTL/LRU bound (so an idle project session reopens and picks up new imports). |
+| `argosy models list` | The built-in decision models (`laya`) and whether the pinned revision is in `$ARGOSY_DECISION_CACHE_DIR` (else the platform cache dir); `--json` for the record per model. |
+| `argosy models pull <name>` | Fetch a built-in decision model once (~1.7 GB for `laya`, into the cache above), verify each file against its pinned SHA-256, lay it out for animist, compile it on `decision.tract.runtime`, and run one sample decision so a broken artifact fails here (`--no-verify` skips the compile); a complete pull is a no-op, and a pull interrupted mid-file resumes by re-fetching the incomplete file. |
 
 Most commands print machine-readable JSON with `--json` and quiet down
 with `--quiet`; exit codes: `0` success, `1` failure, `2` usage.
@@ -374,7 +387,9 @@ The hybrid index embeds through [animist](https://github.com/craft-build/animist
 By default that is the local in-process backend: `index.model` picks a
 registry preset (`all-minilm-l6-v2`, the default, or `bge-small-en-v1.5`),
 whose ONNX weights download once (~90 MB) into `$ARGOSY_EMBED_CACHE_DIR`
-or the platform cache dir and then run offline. `index.embedding.tract`
+or the platform cache dir and then run offline. (The decision model has the
+same arrangement under `$ARGOSY_DECISION_CACHE_DIR`; see
+[Toolsets](#toolsets).) `index.embedding.tract`
 is animist's `TractConfig` verbatim — `runtime = "auto" | "cpu" | "metal" |
 "cuda"`, plus custom `models` entries pointing at your own ONNX export and
 tokenizer:

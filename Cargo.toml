@@ -54,6 +54,7 @@ reqwest = {
   ],
   optional = true
 }
+prost = { version = "0.14", optional = true }
 rmcp = {
   version = "3.12",
   default-features = false,
@@ -90,6 +91,7 @@ tracing = { version = "0.1", default-features = false, optional = true }
 tract-linalg = { version = "0.23", optional = true, features = [
     "multithread-mm"
 ]}
+tract-onnx = { version = "0.23.11", default-features = false, optional = true }
 tree-sitter = { version = "0.27", optional = true }
 tree-sitter-bash = { version = "0.25", optional = true }
 tree-sitter-c = { version = "0.24", optional = true }
@@ -155,7 +157,15 @@ tokio = {
 [features]
 default = ["code-tools", "decision", "decision-tract", "default-index", "mcp"]
 decision = ["dep:reqwest"]
-decision-tract = ["decision", "dep:animist", "dep:tokio", "dep:tract-linalg"]
+decision-tract = [
+  "decision",
+  "dep:animist",
+  "dep:hf-hub",
+  "dep:prost",
+  "dep:tokio",
+  "dep:tract-linalg",
+  "dep:tract-onnx",
+]
 code-tools = [
   "dep:ast-grep-core",
   "dep:ast-grep-language",

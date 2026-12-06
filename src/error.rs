@@ -103,6 +103,27 @@ pub enum Error {
     #[snafu(display("decision provider failed: {reason}"))]
     Decision { reason: String },
 
+    // The preset's artifact is not in the cache: configuration is fine, the
+    // model just has to be pulled first.
+    #[cfg(feature = "decision-tract")]
+    #[snafu(display(
+        "decision.model `{model}` is a built-in preset that has not been downloaded; run \
+         `argosy models pull {model}` (cache: {})",
+        cache.display()
+    ))]
+    ModelNotDownloaded { model: String, cache: PathBuf },
+
+    #[cfg(feature = "decision-tract")]
+    #[snafu(display("failed to download the `{model}` decision model: {source}"))]
+    ModelPull {
+        model: String,
+        source: hf_hub::HFError,
+    },
+
+    #[cfg(feature = "decision-tract")]
+    #[snafu(display("the `{model}` decision model artifact is unusable: {reason}"))]
+    ModelArtifact { model: String, reason: String },
+
     // Packaging refuses to follow the symlink: materializing it would
     // smuggle outside content into the distributed artifact.
     #[snafu(display(

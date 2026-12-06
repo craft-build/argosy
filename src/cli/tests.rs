@@ -166,4 +166,37 @@ mod agent_parse_tests {
             );
         }
     }
+
+    #[cfg(feature = "decision-tract")]
+    #[test]
+    fn models_parse_list_and_pull_with_an_opt_out_of_verification() {
+        let cli = Cli::try_parse_from(["argosy", "models", "list"]).expect("argv parses");
+        assert!(matches!(
+            cli.command,
+            Command::Models(ModelsArgs {
+                verb: ModelsVerb::List
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["argosy", "--json", "models", "pull", "laya"])
+            .expect("argv parses");
+        assert_eq!(cli.json, Some(true));
+        let Command::Models(ModelsArgs {
+            verb: ModelsVerb::Pull(pull),
+        }) = cli.command
+        else {
+            panic!("expected `models pull` argv, got another command");
+        };
+        assert_eq!(pull.name, "laya");
+        assert!(!pull.no_verify, "verification is the default");
+
+        let cli = Cli::try_parse_from(["argosy", "models", "pull", "laya", "--no-verify"]).unwrap();
+        let Command::Models(ModelsArgs {
+            verb: ModelsVerb::Pull(pull),
+        }) = cli.command
+        else {
+            panic!("expected `models pull` argv, got another command");
+        };
+        assert!(pull.no_verify);
+    }
 }

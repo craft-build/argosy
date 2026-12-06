@@ -6,6 +6,8 @@
 
 mod budget;
 #[cfg(feature = "decision-tract")]
+pub mod preset;
+#[cfg(feature = "decision-tract")]
 mod tract;
 
 use std::collections::BTreeMap;
