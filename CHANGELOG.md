@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2](https://github.com/craft-build/argosy/compare/v0.9.1...v0.9.2) - 2026-12-07
+
+### Added
+
+- *(decision)* add the built-in laya preset and `argosy models pull`
+- *(decision)* decide in-process on tract models (animist 0.10)
+
 ### Other
 
 - *(deps)* animist 0.10 — recorded embedding identities move to `…@animist-0.10`, so an existing index rebuilds once
