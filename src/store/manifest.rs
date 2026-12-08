@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use super::error::{Result, StoreError, io_at};
@@ -10,7 +11,7 @@ use super::{Digest, files};
 
 const FILE_NAME: &str = "MANIFEST";
 const HEADER: &str = "argosy-manifest ";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// A pulled bundle as a scope lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,28 @@ pub struct Import {
     pub commit: Option<String>,
 }
 
+/// The local bundle as a manifest lists it: its pack, and when it became
+/// the local bundle, which becomes [`Version::since`] once it is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Local {
+    /// The bundle's content.
+    pub pack: Digest,
+    /// When it became the local bundle.
+    pub since: SystemTime,
+}
+
+/// A superseded version of the local bundle, still on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    /// The version's pack.
+    pub pack: Digest,
+    /// When it became the local bundle: the day it was last written on is
+    /// what retention goes by.
+    pub since: SystemTime,
+    /// When it stopped being current.
+    pub saved: SystemTime,
+}
+
 /// Which packs a scope is made of. A scope never written to reads as the
 /// default, generation 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,9 +51,9 @@ pub struct Manifest {
     /// Goes up by one with every commit.
     pub generation: u64,
     /// The writable bundle; always `None` in the global scope.
-    pub local: Option<Digest>,
+    pub local: Option<Local>,
     /// Superseded local packs still on disk, newest first.
-    pub previous: Vec<Digest>,
+    pub previous: Vec<Version>,
     /// Pulled bundles by checkout name.
     pub imports: BTreeMap<String, Import>,
 }
@@ -74,8 +97,19 @@ impl Manifest {
             let mut words = line.split(' ');
             match words.next()? {
                 "generation" => manifest.generation = words.next()?.parse().ok()?,
-                "local" => manifest.local = Some(words.next()?.parse().ok()?),
-                "previous" => manifest.previous.push(words.next()?.parse().ok()?),
+                "local" => {
+                    manifest.local = Some(Local {
+                        pack: words.next()?.parse().ok()?,
+                        since: unix_time(words.next()?)?,
+                    });
+                }
+                "previous" => {
+                    manifest.previous.push(Version {
+                        pack: words.next()?.parse().ok()?,
+                        since: unix_time(words.next()?)?,
+                        saved: unix_time(words.next()?)?,
+                    });
+                }
                 "import" => {
                     let name = words.next()?.to_string();
                     let pack = words.next()?.parse().ok()?;
@@ -101,11 +135,17 @@ impl Manifest {
         }
         self.generation += 1;
         let mut body = format!("{HEADER}{VERSION}\ngeneration {}", self.generation);
-        if let Some(id) = self.local {
-            let _ = write!(body, "\nlocal {id}");
+        if let Some(local) = &self.local {
+            let _ = write!(body, "\nlocal {} {}", local.pack, seconds(local.since));
         }
-        for id in &self.previous {
-            let _ = write!(body, "\nprevious {id}");
+        for version in &self.previous {
+            let _ = write!(
+                body,
+                "\nprevious {} {} {}",
+                version.pack,
+                seconds(version.since),
+                seconds(version.saved)
+            );
         }
         for (name, import) in &self.imports {
             let _ = write!(body, "\nimport {name} {}", import.pack);
@@ -121,6 +161,18 @@ impl Manifest {
             |_| Ok(()),
         )
     }
+}
+
+/// The time a manifest line names in seconds since the epoch; `None` for one
+/// no clock can hold, which makes the manifest corrupt rather than panicking.
+fn unix_time(secs: &str) -> Option<SystemTime> {
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs.parse().ok()?))
+}
+
+/// A time as a manifest line spells it.
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// The spelling argosy already requires of checkout names.

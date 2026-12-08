@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, thread};
 
+use super::retention::{KEPT_DAYS, KEPT_PREVIOUS, keep};
 use super::*;
 
 /// A scratch directory removed on drop.
@@ -291,30 +292,213 @@ fn an_edit_computed_under_the_lock_sees_the_latest_version() {
 fn recent_local_versions_are_kept_and_older_ones_go() {
     let scratch = Scratch::new();
     let store = scratch.store();
+    let dir = store.project_dir("p").unwrap();
+    let edit = |text: &str| vec![put("memory/a.md", text, Expect::Any)];
     for i in 0..10 {
-        let edit = put("memory/a.md", &format!("v{i}"), Expect::Any);
-        store.commit_local_edits("p", vec![edit]).unwrap();
+        store
+            .commit_local_edits("p", edit(&format!("v{i}")))
+            .unwrap();
     }
     let manifest = store.snapshot("p").unwrap().project;
     assert_eq!(manifest.generation, 10);
-    let packs = store.project_dir("p").unwrap().join("packs");
-    let versions: Vec<Vec<u8>> = manifest
-        .previous
-        .iter()
-        .map(|id| {
-            Pack::open(&packs, *id)
-                .unwrap()
-                .read("memory/a.md")
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(versions, [b"v8", b"v7", b"v6"]);
+    let packs = dir.join("packs");
+    let versions = |manifest: &Manifest| -> Vec<Vec<u8>> {
+        manifest
+            .previous
+            .iter()
+            .map(|version| {
+                Pack::open(&packs, version.pack)
+                    .unwrap()
+                    .read("memory/a.md")
+                    .unwrap()
+            })
+            .collect()
+    };
+    assert_eq!(versions(&manifest), [b"v8", b"v7", b"v6"]);
     assert_eq!(files_in(&packs, "pack").len(), 1 + KEPT_PREVIOUS);
+    let age = |time: SystemTime| {
+        time.elapsed()
+            .is_ok_and(|since| since < Duration::from_secs(60))
+    };
+    assert!(
+        manifest
+            .previous
+            .iter()
+            .all(|version| age(version.since) && age(version.saved)),
+        "versions are dated"
+    );
 
     // An edit that changes nothing is not a new version.
-    let same = put("memory/a.md", "v9", Expect::Any);
-    store.commit_local_edits("p", vec![same]).unwrap();
+    store.commit_local_edits("p", edit("v9")).unwrap();
     assert_eq!(store.snapshot("p").unwrap().project.generation, 10);
+
+    // The last version of a day outlives the count cut for a fortnight.
+    let backdate = |digest: &Digest, days: u64| {
+        let mut manifest = Manifest::load(&dir).unwrap();
+        let version = manifest
+            .previous
+            .iter_mut()
+            .find(|version| &version.pack == digest)
+            .unwrap();
+        version.since = SystemTime::now() - Duration::from_secs(days * 86_400);
+        manifest.commit(&dir).unwrap();
+    };
+    let v8 = manifest.previous[0].pack;
+    backdate(&v8, 2);
+    for i in 10..30 {
+        store
+            .commit_local_edits("p", edit(&format!("v{i}")))
+            .unwrap();
+    }
+    let kept = versions(&store.snapshot("p").unwrap().project);
+    assert_eq!(kept.len(), KEPT_PREVIOUS + 1);
+    assert_eq!(kept.last(), Some(&b"v8".to_vec()));
+
+    backdate(&v8, KEPT_DAYS as u64 + 1);
+    store.commit_local_edits("p", edit("v30")).unwrap();
+    assert!(!versions(&store.snapshot("p").unwrap().project).contains(&b"v8".to_vec()));
+}
+
+#[test]
+fn a_version_dated_past_any_clock_is_corrupt() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let pack = store
+        .commit_local_edits("p", vec![put("a.md", "x", Expect::Absent)])
+        .unwrap()
+        .pack;
+    let path = store.project_dir("p").unwrap().join("MANIFEST");
+    for line in [
+        format!("local {pack} 18446744073709551615"),
+        format!("previous {pack} 18446744073709551615 1"),
+        format!("previous {pack} 1 18446744073709551615"),
+    ] {
+        let body = format!("argosy-manifest 2\ngeneration 1\n{line}");
+        fs::write(
+            &path,
+            format!("{body}\nchecksum {}\n", Digest::of(body.as_bytes())),
+        )
+        .unwrap();
+        let error = store.snapshot("p").unwrap_err();
+        assert!(
+            matches!(error, StoreError::Corrupt { .. }),
+            "{line}: {error}"
+        );
+    }
+}
+
+mod retention {
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// Noon UTC on a day long after the epoch, so "yesterday" is too.
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + 1000 * DAY + Duration::from_secs(12 * 3600)
+    }
+
+    fn version(tag: u8, since: SystemTime) -> Version {
+        Version {
+            pack: Digest::of(&[tag]),
+            since,
+            // `keep` goes by `since` alone.
+            saved: since,
+        }
+    }
+
+    /// What `commit_local` leaves in `previous` after a version is written at
+    /// each of `times`, in order: each replaced version goes in newest first,
+    /// then the list is kept.
+    fn committed(times: &[SystemTime]) -> Vec<Version> {
+        let (mut current, mut previous) = (None, Vec::new());
+        for (tag, &written) in times.iter().enumerate() {
+            if let Some((pack, since)) = current {
+                previous.insert(
+                    0,
+                    Version {
+                        pack: Digest::of(&[pack]),
+                        since,
+                        saved: written,
+                    },
+                );
+                previous = keep(&previous, written);
+            }
+            current = Some((tag as u8, written));
+        }
+        previous
+    }
+
+    /// Versions 0..`count`, newest first, each a minute apart, ending at `end`.
+    fn burst(count: u8, end: SystemTime) -> Vec<Version> {
+        (0..count)
+            .map(|i| version(i, end - Duration::from_secs(60 * u64::from(i))))
+            .collect()
+    }
+
+    fn digests(tags: &[u8]) -> Vec<Digest> {
+        tags.iter().map(|tag| Digest::of(&[*tag])).collect()
+    }
+
+    fn ids(previous: &[Version]) -> Vec<Digest> {
+        previous.iter().map(|version| version.pack).collect()
+    }
+
+    #[test]
+    fn the_newest_three_stay_whatever_their_age() {
+        let mut previous = burst(20, now());
+        previous.extend(burst(20, now() - 365 * DAY));
+        assert_eq!(ids(&keep(&previous, now())), digests(&[0, 1, 2]));
+        assert_eq!(keep(&[], now()), []);
+    }
+
+    #[test]
+    fn the_last_version_of_each_day_stays_for_a_fortnight() {
+        let mut previous = burst(20, now());
+        previous.extend(burst(3, now() - DAY + Duration::from_secs(3600)));
+        previous.extend(burst(1, now() - 13 * DAY));
+        assert_eq!(
+            ids(&keep(&previous, now())),
+            digests(&[0, 1, 2, 0, 0]),
+            "today's first three, yesterday's newest, and the one from 13 days ago"
+        );
+    }
+
+    #[test]
+    fn the_last_version_of_a_day_is_the_one_it_ended_on() {
+        let at = |day: u32, hour: u64| {
+            SystemTime::UNIX_EPOCH + DAY * day + Duration::from_secs(hour * 3600)
+        };
+        // Two versions on one day, then four on the next.
+        let times = [
+            at(1000, 10),
+            at(1000, 11),
+            at(1001, 9),
+            at(1001, 10),
+            at(1001, 11),
+            at(1001, 12),
+        ];
+        assert_eq!(
+            ids(&committed(&times)),
+            digests(&[4, 3, 2, 1]),
+            "the newest three, then the state the first day ended on"
+        );
+    }
+
+    #[test]
+    fn versions_older_than_a_fortnight_go() {
+        let mut previous = burst(20, now());
+        previous.push(version(7, now() - 14 * DAY + Duration::from_secs(1)));
+        assert_eq!(ids(&keep(&previous, now())), digests(&[0, 1, 2, 7]));
+        previous[20].since = now() - 14 * DAY;
+        assert_eq!(ids(&keep(&previous, now())), digests(&[0, 1, 2]));
+    }
+
+    #[test]
+    fn a_clock_that_moved_back_changes_nothing() {
+        let mut previous = burst(20, now());
+        previous.push(version(9, now() + DAY));
+        assert_eq!(ids(&keep(&previous, now())), digests(&[0, 1, 2, 9]));
+    }
 }
 
 #[test]
@@ -376,20 +560,22 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
 }
 
 #[test]
-fn a_newer_format_is_reported_and_left_alone() {
+fn a_newer_or_older_format_is_reported_and_left_alone() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let edit = || vec![put("a.md", "x", Expect::Any)];
     store.commit_local_edits("p", edit()).unwrap();
     let path = store.project_dir("p").unwrap().join("MANIFEST");
-    let newer = "argosy-manifest 2\nsomething else\n";
-    fs::write(&path, newer).unwrap();
-    let error = store.commit_local_edits("p", edit()).unwrap_err();
-    assert!(matches!(
-        error,
-        StoreError::UnsupportedVersion { version: 2, .. }
-    ));
-    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    for (version, body) in [(3, "something else\n"), (1, "generation 4\n")] {
+        let other = format!("argosy-manifest {version}\n{body}");
+        fs::write(&path, &other).unwrap();
+        let error = store.commit_local_edits("p", edit()).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::UnsupportedVersion { version: found, .. } if found == version
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), other);
+    }
 }
 
 #[test]

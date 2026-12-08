@@ -37,24 +37,24 @@ mod files;
 mod index;
 mod manifest;
 mod pack;
+mod retention;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub use digest::Digest;
 pub use error::{Result, StoreError};
 pub use index::{IndexSegment, IndexSpec, Passage, PassageInput};
-pub use manifest::{Import, Manifest};
+pub use manifest::{Import, Local, Manifest, Version};
 pub use pack::{Pack, PackDiff, PackEntry, PackFile};
 
 use error::io_at;
 use files::FileLock;
-
-/// How many superseded local packs stay on disk as recovery points.
-const KEPT_PREVIOUS: usize = 3;
+use retention::keep;
 
 /// What a local edit requires of the file it replaces, so two sessions editing
 /// one document cannot silently overwrite each other.
@@ -263,12 +263,12 @@ impl Store {
         global: &Manifest,
     ) -> Result<Vec<Bundle>> {
         let mut bundles = Vec::new();
-        if let Some(id) = project.local {
+        if let Some(local) = &project.local {
             bundles.push(Bundle {
                 name: None,
                 origin: Origin::Local,
                 commit: None,
-                pack: Pack::open(&self.area(slug, Origin::Local)?.join("packs"), id)?,
+                pack: Pack::open(&self.area(slug, Origin::Local)?.join("packs"), local.pack)?,
             });
         }
         for (manifest, origin) in [(project, Origin::Project), (global, Origin::Global)] {
@@ -383,8 +383,8 @@ impl Store {
         let (_project, dir) = self.lock_project(slug)?;
         let packs = dir.join("packs");
         let mut manifest = Manifest::load(&dir)?;
-        let mut content: BTreeMap<String, PackFile> = match manifest.local {
-            Some(id) => Pack::open(&packs, id)?
+        let mut content: BTreeMap<String, PackFile> = match &manifest.local {
+            Some(local) => Pack::open(&packs, local.pack)?
                 .read_all()?
                 .into_iter()
                 .map(|file| (file.path.clone(), file))
@@ -422,13 +422,26 @@ impl Store {
             applied,
             value,
         };
-        if manifest.local == Some(id) {
+        if manifest.local.is_some_and(|local| local.pack == id) {
             return Ok(commit);
         }
-        if let Some(old) = manifest.local.replace(id) {
-            manifest.previous.retain(|kept| *kept != id && *kept != old);
-            manifest.previous.insert(0, old);
-            manifest.previous.truncate(KEPT_PREVIOUS);
+        let now = SystemTime::now();
+        if let Some(old) = manifest.local.replace(Local {
+            pack: id,
+            since: now,
+        }) {
+            manifest
+                .previous
+                .retain(|kept| kept.pack != id && kept.pack != old.pack);
+            manifest.previous.insert(
+                0,
+                Version {
+                    pack: old.pack,
+                    since: old.since,
+                    saved: now,
+                },
+            );
+            manifest.previous = keep(&manifest.previous, now);
         }
         manifest.commit(&dir)?;
 
@@ -436,8 +449,8 @@ impl Store {
         let keep: HashSet<Digest> = manifest
             .local
             .iter()
-            .chain(&manifest.previous)
-            .copied()
+            .map(|local| local.pack)
+            .chain(manifest.previous.iter().map(|version| version.pack))
             .collect();
         let _ = files::sweep(&packs, &keep);
         let _ = files::sweep(&dir.join("index"), &keep);
