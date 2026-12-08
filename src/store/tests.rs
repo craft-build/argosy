@@ -586,7 +586,12 @@ fn commits_survive_killed_processes() {
     let seconds = env::var("ARGOSY_KILL_SECONDS").map_or(4, |s| s.parse().unwrap());
     let start = |role: &str| -> Child {
         Command::new(env::current_exe().unwrap())
-            .args(["--exact", "store::tests::kill_child", "--ignored"])
+            .args([
+                "--exact",
+                "store::tests::kill_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("ARGOSY_KILL_ROOT", &scratch.0)
             .env("ARGOSY_KILL_ROLE", role)
             .stdout(Stdio::null())
