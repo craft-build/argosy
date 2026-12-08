@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod package;
 pub mod pull;
 pub mod skill;
+pub mod store;
 pub mod styleguide;
 #[cfg(test)]
 pub(crate) mod testutil;

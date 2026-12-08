@@ -1,0 +1,671 @@
+//! Store tests, including one that kills writer processes at random.
+
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use std::{env, thread};
+
+use super::*;
+
+/// A scratch directory removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("argosy-store-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn store(&self) -> Store {
+        Store::open(self.0.join("store")).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn file(path: &str, text: &str) -> PackFile {
+    PackFile {
+        path: path.to_string(),
+        bytes: text.as_bytes().to_vec(),
+        executable: false,
+    }
+}
+
+fn put(path: &str, text: &str, expect: Expect) -> Edit {
+    Edit::Put {
+        file: file(path, text),
+        expect,
+    }
+}
+
+fn spec(model: &str) -> IndexSpec {
+    IndexSpec {
+        model: model.to_string(),
+        dimensions: 2,
+        chunker: "whole-file@1".to_string(),
+    }
+}
+
+/// One passage per file.
+fn whole_files(pack: &Pack) -> Result<Vec<PassageInput>> {
+    pack.read_all()?
+        .into_iter()
+        .map(|file| {
+            Ok(PassageInput {
+                ordinal: 0,
+                start: 0,
+                end: file.bytes.len() as u64,
+                start_line: 1,
+                end_line: 1,
+                heading_path: String::new(),
+                embed_text: String::from_utf8(file.bytes).unwrap(),
+                path: file.path,
+            })
+        })
+        .collect()
+}
+
+fn fake_embed(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect())
+}
+
+fn no_embed(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    panic!("embedded {texts:?}, which the store already held")
+}
+
+fn find(snapshot: &Snapshot, origin: Origin) -> &Bundle {
+    snapshot
+        .bundles
+        .iter()
+        .find(|bundle| bundle.origin == origin)
+        .unwrap()
+}
+
+fn files_in(dir: &Path, extension: &str) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == extension))
+        .collect()
+}
+
+#[test]
+fn a_second_project_embeds_nothing() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let rules = || vec![file("argosy.md", "rules"), file("document/a.md", "alpha")];
+    store
+        .install_global("rules", Some("abc123"), rules())
+        .unwrap();
+
+    let one = store.snapshot("one").unwrap();
+    let global = find(&one, Origin::Global);
+    let first = store
+        .ensure_index("one", global, &spec("m"), whole_files, &[], fake_embed)
+        .unwrap();
+
+    let two = store.snapshot("two").unwrap();
+    let global = find(&two, Origin::Global);
+    let second = store
+        .ensure_index("two", global, &spec("m"), whole_files, &[], no_embed)
+        .unwrap();
+    assert_eq!(first, second);
+
+    // The same content imported by one project only shares storage too.
+    store
+        .install_project("three", "mine", None, rules())
+        .unwrap();
+    let three = store.snapshot("three").unwrap();
+    let import = find(&three, Origin::Project);
+    store
+        .ensure_index("three", import, &spec("m"), whole_files, &[], no_embed)
+        .unwrap();
+    assert_eq!(files_in(&store.shared().join("packs"), "pack").len(), 1);
+}
+
+#[test]
+fn an_update_embeds_only_changed_text() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let old = vec![file("a.md", "same"), file("b.md", "before")];
+    store.install_global("rules", None, old).unwrap();
+    let before = store.snapshot("p").unwrap();
+    let old = store
+        .ensure_index(
+            "p",
+            find(&before, Origin::Global),
+            &spec("m"),
+            whole_files,
+            &[],
+            fake_embed,
+        )
+        .unwrap();
+
+    let new = vec![
+        file("a.md", "same"),
+        file("b.md", "after"),
+        file("c.md", "after"),
+    ];
+    store.install_global("rules", None, new).unwrap();
+    assert!(!store.is_current("p", &before).unwrap());
+    let after = store.snapshot("p").unwrap();
+    let segment = store
+        .ensure_index(
+            "p",
+            find(&after, Origin::Global),
+            &spec("m"),
+            whole_files,
+            &[&old],
+            |texts| {
+                assert_eq!(texts, ["after"], "unchanged or repeated text was embedded");
+                fake_embed(texts)
+            },
+        )
+        .unwrap();
+    assert_eq!(segment.vector(0), [4.0, 1.0]);
+    assert_eq!(segment.vector(1), segment.vector(2));
+
+    // Vectors from another model are never reused.
+    let mut embedded = 0;
+    store
+        .ensure_index(
+            "p",
+            find(&after, Origin::Global),
+            &spec("n"),
+            whole_files,
+            &[&old],
+            |texts| {
+                embedded = texts.len();
+                fake_embed(texts)
+            },
+        )
+        .unwrap();
+    assert_eq!(embedded, 2);
+}
+
+#[test]
+fn a_project_never_sees_another_projects_bundles() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let secret = put("memory/secret.md", "private", Expect::Absent);
+    store.commit_local("one", vec![secret]).unwrap();
+    store
+        .install_project("one", "team", None, vec![file("a.md", "team")])
+        .unwrap();
+    assert_eq!(store.snapshot("one").unwrap().bundles.len(), 2);
+    assert!(store.snapshot("two").unwrap().bundles.is_empty());
+}
+
+#[test]
+fn local_edits_are_atomic_and_detect_conflicts() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    store
+        .commit_local("p", vec![put("memory/a.md", "one", Expect::Absent)])
+        .unwrap();
+    let seen = Expect::Is(Digest::of(b"one"));
+    store
+        .commit_local("p", vec![put("memory/a.md", "two", seen)])
+        .unwrap();
+
+    // A second session still holding "one" must not overwrite "two", and the
+    // valid edit beside its stale one must not land either.
+    let stale = vec![
+        put("memory/b.md", "new", Expect::Absent),
+        put("memory/a.md", "three", seen),
+    ];
+    let error = store.commit_local("p", stale).unwrap_err();
+    assert!(matches!(error, StoreError::Conflict { .. }), "{error}");
+    let snapshot = store.snapshot("p").unwrap();
+    let pack = &find(&snapshot, Origin::Local).pack;
+    assert_eq!(pack.read("memory/a.md").unwrap(), b"two");
+    assert!(pack.entry("memory/b.md").is_none());
+
+    let delete = |path: &str| Edit::Delete {
+        path: path.to_string(),
+        expect: Expect::Any,
+    };
+    assert!(store.commit_local("p", vec![delete("nope.md")]).is_err());
+    store
+        .commit_local("p", vec![delete("memory/a.md")])
+        .unwrap();
+    let after = store.snapshot("p").unwrap();
+    assert!(find(&after, Origin::Local).pack.entries().is_empty());
+    // The earlier snapshot is still whole.
+    #[cfg(unix)]
+    assert_eq!(pack.read("memory/a.md").unwrap(), b"two");
+}
+
+#[test]
+fn recent_local_versions_are_kept_and_older_ones_go() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    for i in 0..10 {
+        let edit = put("memory/a.md", &format!("v{i}"), Expect::Any);
+        store.commit_local("p", vec![edit]).unwrap();
+    }
+    let manifest = store.snapshot("p").unwrap().project;
+    assert_eq!(manifest.generation, 10);
+    let packs = store.project_dir("p").unwrap().join("packs");
+    let versions: Vec<Vec<u8>> = manifest
+        .previous
+        .iter()
+        .map(|id| {
+            Pack::open(&packs, *id)
+                .unwrap()
+                .read("memory/a.md")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(versions, [b"v8", b"v7", b"v6"]);
+    assert_eq!(files_in(&packs, "pack").len(), 1 + KEPT_PREVIOUS);
+
+    // An edit that changes nothing is not a new version.
+    let same = put("memory/a.md", "v9", Expect::Any);
+    store.commit_local("p", vec![same]).unwrap();
+    assert_eq!(store.snapshot("p").unwrap().project.generation, 10);
+}
+
+#[test]
+fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let content = || vec![file("a.md", "some content")];
+    store.install_global("rules", None, content()).unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let built = store
+        .ensure_index("p", global, &spec("m"), whole_files, &[], fake_embed)
+        .unwrap();
+
+    let index = &files_in(&store.shared().join("index"), "idx")[0];
+    let good = fs::read(index).unwrap();
+    for at in 0..good.len() {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        fs::write(index, &bad).unwrap();
+        assert!(store.load_index("p", global, &spec("m")).unwrap().is_none());
+    }
+    fs::write(index, &good[..good.len() / 2]).unwrap();
+    let rebuilt = store
+        .ensure_index("p", global, &spec("m"), whole_files, &[], fake_embed)
+        .unwrap();
+    assert_eq!(rebuilt, built);
+
+    let pack = &files_in(&store.shared().join("packs"), "pack")[0];
+    let good = fs::read(pack).unwrap();
+    for at in 0..good.len() {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        fs::write(pack, &bad).unwrap();
+        let read = store
+            .snapshot("p")
+            .and_then(|s| find(&s, Origin::Global).pack.read("a.md"));
+        assert!(read.is_err(), "a flipped bit at byte {at} went unnoticed");
+    }
+    // Pulling the same bundle again repairs it.
+    store.install_global("rules", None, content()).unwrap();
+    assert_eq!(fs::read(pack).unwrap(), good);
+
+    // A pack another format version wrote is not repaired but reported, and
+    // left for the argosy that can read it.
+    let mut newer = good.clone();
+    newer[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(pack, &newer).unwrap();
+    let error = store.install_global("rules", None, content()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::UnsupportedVersion { version: 2, .. }),
+        "{error}"
+    );
+    assert_eq!(fs::read(pack).unwrap(), newer);
+    assert!(matches!(
+        store.snapshot("p"),
+        Err(StoreError::UnsupportedVersion { .. })
+    ));
+}
+
+#[test]
+fn a_newer_format_is_reported_and_left_alone() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let edit = || vec![put("a.md", "x", Expect::Any)];
+    store.commit_local("p", edit()).unwrap();
+    let path = store.project_dir("p").unwrap().join("MANIFEST");
+    let newer = "argosy-manifest 2\nsomething else\n";
+    fs::write(&path, newer).unwrap();
+    let error = store.commit_local("p", edit()).unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::UnsupportedVersion { version: 2, .. }
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[test]
+fn garbage_collection_keeps_everything_still_listed() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let bundle = |text: &str| vec![file("a.md", text)];
+    store.install_global("g", None, bundle("old")).unwrap();
+    store.install_global("g", None, bundle("new")).unwrap();
+    store
+        .install_project("p", "i", None, bundle("import"))
+        .unwrap();
+    store
+        .install_project("q", "i", None, bundle("import"))
+        .unwrap();
+    fs::write(store.root.join("projects/.DS_Store"), "").unwrap();
+
+    assert_eq!(store.collect_garbage().unwrap(), 1, "only `old` is unused");
+    assert!(store.remove_project_import("p", "i").unwrap());
+    assert!(!store.remove_project_import("p", "i").unwrap());
+    assert_eq!(store.collect_garbage().unwrap(), 0, "`q` still uses it");
+
+    // With one project unreadable, nothing is provably unused.
+    let manifest = store.project_dir("q").unwrap().join("MANIFEST");
+    let good = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "scribble").unwrap();
+    assert!(store.remove_global("g").unwrap());
+    assert!(store.collect_garbage().is_err());
+    fs::write(&manifest, good).unwrap();
+    assert_eq!(store.collect_garbage().unwrap(), 1);
+    assert_eq!(store.snapshot("q").unwrap().bundles.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_committed_write_is_not_reported_as_failed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("scope");
+    files::create_private_dir(&dir).unwrap();
+    // Writable and searchable, but not readable: the directory cannot be
+    // opened to flush it.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::File::open(&dir).is_ok() {
+        // Root reads whatever the mode says: nothing to test.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let written = files::write_atomic(&dir, "file", &[b"content"], |_| Ok(()));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    written.expect("the name was taken; only the directory flush failed");
+    assert_eq!(fs::read_to_string(dir.join("file")).unwrap(), "content");
+}
+
+#[test]
+fn unsafe_names_and_paths_are_refused() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    for path in [
+        "", "/a", "../a", "a/../b", "a//b", "a/", "./a", "a\\b", "C:a",
+    ] {
+        let error = store.install_global("g", None, vec![file(path, "")]);
+        assert!(
+            matches!(error, Err(StoreError::InvalidPath { .. })),
+            "{path}"
+        );
+    }
+    let twice = vec![file("a", "1"), file("a", "2")];
+    assert!(store.install_global("g", None, twice).is_err());
+    // `a.b` sorts between `a` and `a/c`.
+    let nested = vec![file("a", ""), file("a.b", ""), file("a/c", "")];
+    assert!(store.install_global("g", None, nested).is_err());
+    // Two names that differ only by case are one name on macOS and Windows:
+    // a bundle that could not be exported there is refused everywhere.
+    for paths in [
+        ["memory/Notes.md", "memory/notes.md"],
+        ["skill/Run.sh", "skill/run.sh"],
+        ["memory", "Memory/a.md"],
+        ["Memory", "memory/a.md"],
+    ] {
+        let files = paths.iter().map(|path| file(path, "")).collect();
+        let error = store.install_global("g", None, files).unwrap_err();
+        assert!(matches!(error, StoreError::InvalidPath { .. }), "{paths:?}");
+        let edits = paths
+            .iter()
+            .map(|path| put(path, "", Expect::Absent))
+            .collect();
+        assert!(
+            matches!(
+                store.commit_local("p", edits),
+                Err(StoreError::InvalidPath { .. })
+            ),
+            "{paths:?}"
+        );
+    }
+    assert_eq!(store.snapshot("p").unwrap().project, Manifest::default());
+    for name in ["", "a b", "a\nlocal", "a/b"] {
+        assert!(store.install_global(name, None, vec![]).is_err(), "{name}");
+    }
+    for slug in ["", ".", "..", "a/b", "a\\b"] {
+        assert!(store.snapshot(slug).is_err(), "{slug}");
+    }
+    assert_eq!(store.snapshot("p").unwrap().global, Manifest::default());
+}
+
+#[test]
+fn export_restores_the_exact_files() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let mut script = file("skill/deploy/run.sh", "#!/bin/sh\n");
+    script.executable = true;
+    let mut binary = file("skill/deploy/logo.png", "");
+    binary.bytes = vec![0, 159, 146, 150, 13, 10];
+    let text = file(
+        "document/a.md",
+        "---\ntype: Note\n---\r\n\u{200b}body\n\n\n",
+    );
+    let all = vec![text, binary, script];
+    store.install_global("g", None, all.clone()).unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let pack = &find(&snapshot, Origin::Global).pack;
+    let dest = scratch.0.join("out");
+    pack.export(&dest).unwrap();
+    for file in &all {
+        assert_eq!(fs::read(dest.join(&file.path)).unwrap(), file.bytes);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &str| fs::metadata(dest.join(path)).unwrap().permissions().mode();
+        assert_ne!(mode("skill/deploy/run.sh") & 0o100, 0);
+        assert_eq!(mode("document/a.md") & 0o111, 0);
+        let root = fs::metadata(&store.root).unwrap().permissions().mode();
+        assert_eq!(root & 0o077, 0, "the store must be private");
+    }
+    assert!(
+        pack.export(&dest).is_err(),
+        "never writes into existing files"
+    );
+}
+
+#[test]
+fn a_sidecar_listing_is_enough_to_plan_an_update() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let old = vec![file("a.md", "a"), file("b.md", "b"), file("c.md", "c")];
+    store.install_global("g", None, old).unwrap();
+    let listing = [("a.md", "a"), ("b.md", "B"), ("d.md", "d")]
+        .map(|(path, text)| (path.to_string(), Digest::of(text.as_bytes())));
+    let snapshot = store.snapshot("p").unwrap();
+    let diff = find(&snapshot, Origin::Global).pack.diff(&listing.into());
+    assert_eq!(diff.added, ["d.md"]);
+    assert_eq!(diff.changed, ["b.md"]);
+    assert_eq!(diff.removed, ["c.md"]);
+}
+
+#[test]
+fn a_project_writes_while_shared_content_is_locked() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    store
+        .install_global("g", None, vec![file("a.md", "g")])
+        .unwrap();
+    let held = store.lock_shared().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = store.clone();
+    thread::spawn(move || {
+        let edit = put("memory/a.md", "x", Expect::Absent);
+        let result = worker.commit_local("p", vec![edit]);
+        let seen = worker.snapshot("p").map(|s| s.bundles.len());
+        let _ = done.send((result.is_ok(), seen.unwrap_or(0)));
+    });
+    let outcome = finished.recv_timeout(Duration::from_secs(20));
+    drop(held);
+    assert_eq!(
+        outcome,
+        Ok((true, 2)),
+        "a local write waited for the pull lock"
+    );
+}
+
+/// The process [`commits_survive_killed_processes`] starts and kills; does
+/// nothing on its own.
+#[test]
+#[ignore = "helper process for commits_survive_killed_processes"]
+fn kill_child() {
+    let (Ok(root), Ok(role)) = (env::var("ARGOSY_KILL_ROOT"), env::var("ARGOSY_KILL_ROLE")) else {
+        return;
+    };
+    let store = Store::open(Path::new(&root).join("store")).unwrap();
+    let me = std::process::id();
+    for i in 0u64.. {
+        match role.as_str() {
+            "pull" => {
+                let bundle = vec![file("a.md", &format!("{me} {i}").repeat(500))];
+                store.install_global("g", None, bundle.clone()).unwrap();
+                store.install_project("b", "i", None, bundle).unwrap();
+                store.collect_garbage().unwrap();
+            }
+            "index" => {
+                let snapshot = store.snapshot("b").unwrap();
+                for bundle in &snapshot.bundles {
+                    store
+                        .ensure_index("b", bundle, &spec("m"), whole_files, &[], fake_embed)
+                        .unwrap();
+                }
+            }
+            slug => {
+                let path = format!("memory/{me}-{i}.md");
+                let edit = put(&path, &path.repeat(20), Expect::Absent);
+                store.commit_local(slug, vec![edit]).unwrap();
+                // Acknowledged only once the store said yes.
+                let mut acks = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(Path::new(&root).join(format!("acks-{slug}-{me}")))
+                    .unwrap();
+                writeln!(acks, "{path}").unwrap();
+            }
+        }
+    }
+}
+
+/// Four local writers, a puller, and an indexer are killed at random while this
+/// process reads. Every acknowledged write must survive, none may be applied
+/// twice or dropped, and no read may see damage or go back in time.
+///
+/// `ARGOSY_KILL_SECONDS` lengthens the run.
+#[test]
+fn commits_survive_killed_processes() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let seconds = env::var("ARGOSY_KILL_SECONDS").map_or(4, |s| s.parse().unwrap());
+    let start = |role: &str| -> Child {
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "store::tests::kill_child", "--ignored"])
+            .env("ARGOSY_KILL_ROOT", &scratch.0)
+            .env("ARGOSY_KILL_ROLE", role)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let roles = ["a", "a", "a", "b", "pull", "index"];
+    let mut children: Vec<Child> = roles.iter().map(|role| start(role)).collect();
+
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let reads = thread::scope(|scope| {
+        let readers: Vec<_> = ["a", "b"]
+            .map(|slug| {
+                let store = &store;
+                scope.spawn(move || {
+                    let (mut last, mut reads) = ((0, 0), 0u64);
+                    while Instant::now() < deadline {
+                        let snapshot = store.snapshot(slug).unwrap();
+                        let now = (snapshot.project.generation, snapshot.global.generation);
+                        assert!(now.0 >= last.0 && now.1 >= last.1, "{last:?} -> {now:?}");
+                        for bundle in &snapshot.bundles {
+                            bundle.pack.verify().unwrap();
+                        }
+                        (last, reads) = (now, reads + 1);
+                    }
+                    reads
+                })
+            })
+            .into();
+
+        let mut died_alone = None;
+        let (mut random, mut kills) = (0x2545_F491_4F6C_DD1D_u64, 0);
+        while Instant::now() < deadline {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            thread::sleep(Duration::from_millis(15 + random % 100));
+            let victim = (random >> 32) as usize % children.len();
+            if let Some(status) = children[victim].try_wait().unwrap() {
+                died_alone = Some((roles[victim], status));
+                break;
+            }
+            children[victim].kill().unwrap();
+            children[victim].wait().unwrap();
+            children[victim] = start(roles[victim]);
+            kills += 1;
+        }
+        for child in &mut children {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        assert_eq!(died_alone, None, "a process failed without being killed");
+        let reads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        eprintln!("{kills} kills, {reads} reads");
+        reads
+    });
+    assert!(reads > 0);
+
+    let mut acknowledged = 0;
+    for slug in ["a", "b"] {
+        let snapshot = store.snapshot(slug).unwrap();
+        let pack = &find(&snapshot, Origin::Local).pack;
+        pack.verify().unwrap();
+        let stored: BTreeSet<&str> = pack.entries().iter().map(|e| e.path.as_str()).collect();
+        for entry in fs::read_dir(&scratch.0).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with(&format!("acks-{slug}-")) {
+                for line in fs::read_to_string(&path).unwrap().split_inclusive('\n') {
+                    if let Some(written) = line.strip_suffix('\n') {
+                        assert!(stored.contains(written), "lost {written}");
+                        acknowledged += 1;
+                    }
+                }
+            }
+        }
+        if slug == "a" {
+            // Only local writes touch this project, each adding one file.
+            assert_eq!(snapshot.project.generation, stored.len() as u64);
+        }
+    }
+    eprintln!("{acknowledged} acknowledged writes, none lost");
+    assert!(acknowledged > 0);
+}

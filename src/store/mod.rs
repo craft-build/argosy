@@ -1,0 +1,452 @@
+//! The machine-wide argosy store: bundle content, passages, and vectors in one
+//! directory shared by every project and every argosy process.
+//!
+//! ```text
+//! <root>/
+//!   shared/            every pulled bundle, whoever imported it
+//!     LOCK
+//!     packs/<pack>.pack
+//!     index/<pack>.<spec>.idx
+//!   global/MANIFEST    the bundles every project sees
+//!   projects/<slug>/   the writable local bundle, plus this project's imports
+//!     LOCK
+//!     MANIFEST
+//!     packs/  index/
+//! ```
+//!
+//! Two file kinds, with different promises:
+//!
+//! - A **pack** ([`Pack`]) holds a bundle's files byte for byte. For a local
+//!   bundle it is the only copy, so it is never rebuilt, guessed at, or
+//!   overwritten.
+//! - An **index segment** ([`IndexSegment`]) holds passages and vectors. It is
+//!   derived: a missing, damaged, or unknown one is rebuilt from its pack.
+//!
+//! Both are immutable and named by what they contain. The only mutable state
+//! is each scope's [`Manifest`], replaced by an atomic rename, which is the
+//! commit point. Readers therefore take no lock.
+//!
+//! Locks are taken inside the methods here, always shared before project, so
+//! callers cannot deadlock. Each is a whole-file lock on its own file, released
+//! by the OS when a process dies. Network filesystems are not supported.
+
+mod codec;
+mod digest;
+mod error;
+mod files;
+mod index;
+mod manifest;
+mod pack;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub use digest::Digest;
+pub use error::{Result, StoreError};
+pub use index::{IndexSegment, IndexSpec, Passage, PassageInput};
+pub use manifest::{Import, Manifest};
+pub use pack::{Pack, PackDiff, PackEntry, PackFile};
+
+use error::io_at;
+use files::FileLock;
+
+/// How many superseded local packs stay on disk as recovery points.
+const KEPT_PREVIOUS: usize = 3;
+
+/// What a local edit requires of the file it replaces, so two sessions editing
+/// one document cannot silently overwrite each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Last writer wins.
+    Any,
+    /// The file must not exist yet.
+    Absent,
+    /// The file must still have this digest.
+    Is(Digest),
+}
+
+/// One change to a local bundle.
+#[derive(Debug, Clone)]
+pub enum Edit {
+    /// Creates or replaces a file.
+    Put { file: PackFile, expect: Expect },
+    /// Removes a file; a missing one is a [`StoreError::Conflict`].
+    Delete { path: String, expect: Expect },
+}
+
+/// Where a visible bundle came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The project's own writable bundle.
+    Local,
+    /// Imported by this project only.
+    Project,
+    /// Installed for every project.
+    Global,
+}
+
+/// One bundle visible to a project, with its pack open.
+#[derive(Debug)]
+pub struct Bundle {
+    /// The checkout name; `None` for the local bundle.
+    pub name: Option<String>,
+    /// Which scope lists the bundle.
+    pub origin: Origin,
+    /// The source commit of a pulled bundle.
+    pub commit: Option<String>,
+    /// The bundle's content.
+    pub pack: Pack,
+}
+
+/// Everything one project can see, at one moment.
+///
+/// Scoping is structural: a bundle outside the two manifests is never opened,
+/// so no query can forget to filter it out.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// The project's manifest as read.
+    pub project: Manifest,
+    /// The global manifest as read.
+    pub global: Manifest,
+    /// Local first, then project imports, then globals.
+    pub bundles: Vec<Bundle>,
+}
+
+/// A handle on the store directory; cheap, and holds no lock.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// Opens the store at `root`, creating its directories (owner-only on Unix,
+    /// since it holds private memory).
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let store = Self { root: root.into() };
+        for dir in [
+            store.root.clone(),
+            store.shared().join("packs"),
+            store.shared().join("index"),
+            store.global_dir(),
+            store.root.join("projects"),
+        ] {
+            files::create_private_dir(&dir)?;
+        }
+        Ok(store)
+    }
+
+    fn shared(&self) -> PathBuf {
+        self.root.join("shared")
+    }
+
+    fn global_dir(&self) -> PathBuf {
+        self.root.join("global")
+    }
+
+    /// The project's directory. The slug becomes a path component, so anything
+    /// but a plain name is refused.
+    fn project_dir(&self, slug: &str) -> Result<PathBuf> {
+        let plain = !slug.is_empty()
+            && slug != "."
+            && slug != ".."
+            && !slug.contains(['/', '\\', ':', '\0'])
+            && !slug.chars().any(char::is_control);
+        if !plain {
+            return Err(StoreError::InvalidName {
+                name: slug.to_string(),
+            });
+        }
+        Ok(self.root.join("projects").join(slug))
+    }
+
+    fn lock_shared(&self) -> Result<FileLock> {
+        FileLock::acquire(&self.shared().join("LOCK"))
+    }
+
+    fn lock_project(&self, slug: &str) -> Result<(FileLock, PathBuf)> {
+        let dir = self.project_dir(slug)?;
+        for sub in ["packs", "index"] {
+            files::create_private_dir(&dir.join(sub))?;
+        }
+        Ok((FileLock::acquire(&dir.join("LOCK"))?, dir))
+    }
+
+    /// The directory holding `origin`'s packs and index segments.
+    fn area(&self, slug: &str, origin: Origin) -> Result<PathBuf> {
+        match origin {
+            Origin::Local => self.project_dir(slug),
+            Origin::Project | Origin::Global => Ok(self.shared()),
+        }
+    }
+
+    /// Opens every bundle `slug` can see. Takes no lock and never waits for a
+    /// writer.
+    pub fn snapshot(&self, slug: &str) -> Result<Snapshot> {
+        let project_dir = self.project_dir(slug)?;
+        loop {
+            let project = Manifest::load(&project_dir)?;
+            let global = Manifest::load(&self.global_dir())?;
+            match self.open_bundles(slug, &project, &global) {
+                Ok(bundles) => {
+                    return Ok(Snapshot {
+                        project,
+                        global,
+                        bundles,
+                    });
+                }
+                // A pack can be retired between reading the manifest and opening
+                // it. If the manifests moved on, so do we; if not, it is missing.
+                Err(error @ StoreError::MissingPack { .. }) => {
+                    if Manifest::load(&project_dir)? == project
+                        && Manifest::load(&self.global_dir())? == global
+                    {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn open_bundles(
+        &self,
+        slug: &str,
+        project: &Manifest,
+        global: &Manifest,
+    ) -> Result<Vec<Bundle>> {
+        let mut bundles = Vec::new();
+        if let Some(id) = project.local {
+            bundles.push(Bundle {
+                name: None,
+                origin: Origin::Local,
+                commit: None,
+                pack: Pack::open(&self.area(slug, Origin::Local)?.join("packs"), id)?,
+            });
+        }
+        for (manifest, origin) in [(project, Origin::Project), (global, Origin::Global)] {
+            for (name, import) in &manifest.imports {
+                bundles.push(Bundle {
+                    name: Some(name.clone()),
+                    origin,
+                    commit: import.commit.clone(),
+                    pack: Pack::open(&self.shared().join("packs"), import.pack)?,
+                });
+            }
+        }
+        Ok(bundles)
+    }
+
+    /// True iff neither manifest has changed since `snapshot` was taken: the
+    /// cheap check a long-lived server makes before each query.
+    pub fn is_current(&self, slug: &str, snapshot: &Snapshot) -> Result<bool> {
+        Ok(
+            Manifest::load(&self.project_dir(slug)?)? == snapshot.project
+                && Manifest::load(&self.global_dir())? == snapshot.global,
+        )
+    }
+
+    /// Installs or replaces a bundle every project sees.
+    ///
+    /// The caller has already verified `files` against the bundle's sidecar.
+    pub fn install_global(
+        &self,
+        name: &str,
+        commit: Option<&str>,
+        files: Vec<PackFile>,
+    ) -> Result<Digest> {
+        let _shared = self.lock_shared()?;
+        self.install(&self.global_dir(), name, commit, files)
+    }
+
+    /// Installs or replaces a bundle only `slug` sees. Its storage is still
+    /// shared: a second project importing the same content adds one manifest
+    /// line.
+    pub fn install_project(
+        &self,
+        slug: &str,
+        name: &str,
+        commit: Option<&str>,
+        files: Vec<PackFile>,
+    ) -> Result<Digest> {
+        let _shared = self.lock_shared()?;
+        let (_project, dir) = self.lock_project(slug)?;
+        self.install(&dir, name, commit, files)
+    }
+
+    fn install(
+        &self,
+        scope: &Path,
+        name: &str,
+        commit: Option<&str>,
+        files: Vec<PackFile>,
+    ) -> Result<Digest> {
+        let mut manifest = Manifest::load(scope)?;
+        let pack = Pack::write(&self.shared().join("packs"), files)?;
+        manifest.imports.insert(
+            name.to_string(),
+            Import {
+                pack,
+                commit: commit.map(str::to_string),
+            },
+        );
+        manifest.commit(scope)?;
+        Ok(pack)
+    }
+
+    /// Stops listing a global bundle; returns whether it was listed. Its
+    /// storage goes at the next [`Store::collect_garbage`].
+    pub fn remove_global(&self, name: &str) -> Result<bool> {
+        let _shared = self.lock_shared()?;
+        Self::uninstall(&self.global_dir(), name)
+    }
+
+    /// Stops listing one of `slug`'s imports; returns whether it was listed.
+    pub fn remove_project_import(&self, slug: &str, name: &str) -> Result<bool> {
+        let _shared = self.lock_shared()?;
+        let (_project, dir) = self.lock_project(slug)?;
+        Self::uninstall(&dir, name)
+    }
+
+    fn uninstall(scope: &Path, name: &str) -> Result<bool> {
+        let mut manifest = Manifest::load(scope)?;
+        let found = manifest.imports.remove(name).is_some();
+        if found {
+            manifest.commit(scope)?;
+        }
+        Ok(found)
+    }
+
+    /// Applies `edits` to the project's local bundle, all or nothing, creating
+    /// the bundle on first use. Only writers of the same project wait.
+    ///
+    /// When this returns `Ok`, the change is on disk and visible to every
+    /// process.
+    pub fn commit_local(&self, slug: &str, edits: Vec<Edit>) -> Result<Digest> {
+        let (_project, dir) = self.lock_project(slug)?;
+        let packs = dir.join("packs");
+        let mut manifest = Manifest::load(&dir)?;
+        let mut content: BTreeMap<String, PackFile> = match manifest.local {
+            Some(id) => Pack::open(&packs, id)?
+                .read_all()?
+                .into_iter()
+                .map(|file| (file.path.clone(), file))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        for edit in edits {
+            let (path, expect) = match &edit {
+                Edit::Put { file, expect } => (file.path.clone(), *expect),
+                Edit::Delete { path, expect } => (path.clone(), *expect),
+            };
+            let found = content.get(&path).map(|file| Digest::of(&file.bytes));
+            let met = match expect {
+                Expect::Any => true,
+                Expect::Absent => found.is_none(),
+                Expect::Is(digest) => found == Some(digest),
+            };
+            if !met || (matches!(edit, Edit::Delete { .. }) && found.is_none()) {
+                return Err(StoreError::Conflict { path, found });
+            }
+            match edit {
+                Edit::Put { file, .. } => content.insert(path, file),
+                Edit::Delete { .. } => content.remove(&path),
+            };
+        }
+
+        let id = Pack::write(&packs, content.into_values().collect())?;
+        if manifest.local == Some(id) {
+            return Ok(id);
+        }
+        if let Some(old) = manifest.local.replace(id) {
+            manifest.previous.retain(|kept| *kept != id && *kept != old);
+            manifest.previous.insert(0, old);
+            manifest.previous.truncate(KEPT_PREVIOUS);
+        }
+        manifest.commit(&dir)?;
+
+        // The commit has happened: failing to tidy up must not report otherwise.
+        let keep: HashSet<Digest> = manifest
+            .local
+            .iter()
+            .chain(&manifest.previous)
+            .copied()
+            .collect();
+        let _ = files::sweep(&packs, &keep);
+        let _ = files::sweep(&dir.join("index"), &keep);
+        Ok(id)
+    }
+
+    /// Deletes shared packs, and their index segments, that no manifest lists.
+    /// Returns how many files went.
+    ///
+    /// One unreadable project manifest stops the whole run: its references are
+    /// unknown, so nothing is provably unused.
+    pub fn collect_garbage(&self) -> Result<usize> {
+        let _shared = self.lock_shared()?;
+        let mut live: HashSet<Digest> = HashSet::new();
+        let mut mark = |dir: &Path| -> Result<()> {
+            let manifest = Manifest::load(dir)?;
+            live.extend(manifest.imports.values().map(|import| import.pack));
+            Ok(())
+        };
+        mark(&self.global_dir())?;
+        let projects = self.root.join("projects");
+        for entry in fs::read_dir(&projects).map_err(io_at(&projects))? {
+            // Stray files, such as `.DS_Store`, are not projects.
+            let path = entry.map_err(io_at(&projects))?.path();
+            if path.is_dir() {
+                mark(&path)?;
+            }
+        }
+        Ok(files::sweep(&self.shared().join("packs"), &live)?
+            + files::sweep(&self.shared().join("index"), &live)?)
+    }
+
+    /// The stored index segment for `bundle` under `spec`, or `None` when it has
+    /// to be built: missing, damaged, or written by another format version.
+    pub fn load_index(
+        &self,
+        slug: &str,
+        bundle: &Bundle,
+        spec: &IndexSpec,
+    ) -> Result<Option<IndexSegment>> {
+        let dir = self.area(slug, bundle.origin)?.join("index");
+        IndexSegment::load(&dir, &bundle.pack, spec)
+    }
+
+    /// Loads `bundle`'s index segment, building it if needed.
+    ///
+    /// Any process may call this, for shared bundles too: it writes derived
+    /// data only and cannot change content. `embed` is called once, with each
+    /// distinct text not found in `reuse`, and not at all if there are none.
+    /// Processes that need the same area built take turns, so each vector is
+    /// computed once; searches and commits do not wait for them.
+    pub fn ensure_index<E>(
+        &self,
+        slug: &str,
+        bundle: &Bundle,
+        spec: &IndexSpec,
+        passages: impl FnOnce(&Pack) -> std::result::Result<Vec<PassageInput>, E>,
+        reuse: &[&IndexSegment],
+        embed: impl FnOnce(&[&str]) -> std::result::Result<Vec<Vec<f32>>, E>,
+    ) -> std::result::Result<IndexSegment, E>
+    where
+        E: From<StoreError>,
+    {
+        if let Some(segment) = self.load_index(slug, bundle, spec)? {
+            return Ok(segment);
+        }
+        let dir = self.area(slug, bundle.origin)?.join("index");
+        let _build = FileLock::acquire(&dir.join("BUILD"))?;
+        if let Some(segment) = self.load_index(slug, bundle, spec)? {
+            return Ok(segment);
+        }
+        let inputs = passages(&bundle.pack)?;
+        let segment = IndexSegment::build(&bundle.pack, spec, inputs, reuse, embed)?;
+        segment.write(&dir)?;
+        Ok(segment)
+    }
+}
