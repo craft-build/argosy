@@ -136,10 +136,9 @@ const REPLACE_WAIT: Duration = Duration::from_secs(1);
 /// Moves `from` onto `to`, replacing it, in one step as far as every reader
 /// can tell.
 ///
-/// Windows refuses to replace a file that is open anywhere, even in a reader
-/// that allows deletion, and antivirus scans hold new files the same way.
-/// Readers hold a manifest for microseconds, so the rename is retried until
-/// one lets go.
+/// Windows can refuse to replace a file that another process has open, or
+/// that an antivirus scan is reading. Readers hold a manifest for
+/// microseconds, so the rename is retried until one lets go.
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     return fs::rename(from, to);
