@@ -1,0 +1,41 @@
+html.navy {
+  --bg: var(--ink);
+  --fg: var(--text);
+  --sidebar-bg: var(--panel);
+  --sidebar-fg: var(--muted);
+  --sidebar-active: var(--accent);
+  --sidebar-spacer: var(--line);
+  --scrollbar: var(--line);
+  --icons: var(--muted);
+  --icons-hover: var(--text);
+  --links: var(--accent);
+  --inline-code-color: var(--gold);
+  --quote-bg: var(--panel);
+  --quote-border: var(--line);
+  --table-border-color: var(--line);
+  --table-header-bg: var(--raised);
+  --table-alternate-bg: var(--panel);
+  --searchbar-bg: var(--ink);
+  --searchbar-fg: var(--text);
+  --searchbar-border-color: var(--line);
+  --searchresults-border-color: var(--line);
+  --searchresults-li-bg: var(--panel);
+}
+
+.navy body { font-family: var(--body); }
+.navy .menu-title, .navy main :is(h1, h2, h3, h4) {
+  font-family: var(--display);
+  letter-spacing: -0.02em;
+}
+.navy main h1::after {
+  content: "";
+  display: block;
+  width: 2.5rem;
+  height: 0.2rem;
+  margin-top: 0.8rem;
+  background: var(--accent);
+}
+.navy main pre > code {
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+}

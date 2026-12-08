@@ -1,0 +1,19 @@
+[book]
+title = "Argosy Docs"
+authors = ["Argosy contributors"]
+language = "en"
+src = "src"
+description = "Set up Argosy, build searchable knowledge bundles, and connect them to your coding harness."
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/craft-build/argosy"
+no-section-label = true
+# Let the host handle 404s; mdBook's fallback uses an absolute base URL.
+input-404 = ""
+additional-css = ["theme/brand.css", "theme/book.css"]
+
+[output.html.search]
+enable = true
+expand = true

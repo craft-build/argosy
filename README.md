@@ -8,6 +8,10 @@ The bundle format follows the [Open Knowledge Format][okf]
 ([spec][okf-spec]); argosy's own requirements are in
 [`docs/specification.md`](docs/specification.md).
 
+[Website](https://craft-build.github.io/argosy/) ·
+[Documentation](https://craft-build.github.io/argosy/docs/) ·
+[Build the site locally](site/README.md)
+
 [okf]: https://github.com/GoogleCloudPlatform/open-knowledge-format
 [okf-spec]: https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md
 

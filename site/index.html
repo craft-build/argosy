@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Argosy gives coding agents searchable project knowledge: documentation, memory, skills, and styleguide rules in portable Markdown bundles.">
+  <meta name="theme-color" content="#081318">
+  <meta name="color-scheme" content="dark">
+  <title>Argosy — Project knowledge for coding agents</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="brand.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="wrap nav" aria-label="Main navigation">
+      <a class="wordmark" href="./" aria-current="page"><img src="favicon.svg" alt="" width="32" height="32">Argosy</a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="docs/">Docs</a>
+        <a href="https://github.com/craft-build/argosy">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <p class="label"><span class="signal" aria-hidden="true"></span>Open source · Rust · MCP</p>
+          <h1>Project knowledge<br>
+            for coding agents<span>.</span></h1>
+          <p class="intro">Give your agents a library they can search across sessions. Argosy keeps documentation, memory, skills, and styleguide rules in portable Markdown bundles.</p>
+          <div class="actions">
+            <a class="button primary" href="docs/quick-start.html">Get started <span aria-hidden="true">→</span></a>
+            <a class="button" href="docs/">Read the docs</a>
+          </div>
+          <p class="install"><span aria-hidden="true">$</span> <code>cargo install argosy</code></p>
+        </div>
+
+        <figure class="terminal">
+          <figcaption><span class="terminal-lights" aria-hidden="true">● ● ●</span> Search example</figcaption>
+          <div class="terminal-body">
+            <pre><code><span class="prompt">$</span> argosy index query "cache"</code></pre>
+            <div class="result">
+              <p class="label">Document passage</p>
+              <p class="uri"><code>argosy://acme/document/caching</code></p>
+              <p class="breadcrumb">Architecture / Cache invalidation · lines 24–26</p>
+              <p>Invalidate the cache after a successful write. Readers rebuild it from source on the next request.</p>
+            </div>
+          </div>
+          <div class="terminal-footer">BM25 + vector search</div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="features wrap" id="features" aria-labelledby="features-title">
+      <p class="label">How it works</p>
+      <h2 id="features-title">From Markdown to MCP</h2>
+      <div class="cards">
+        <article class="card">
+          <span class="label">01 / Store</span>
+          <h3>Portable knowledge</h3>
+          <p>Use the Open Knowledge Format to keep docs, skills, and rules in plain Markdown. Import shared bundles pinned to exact Git commits, and leave working memory out of published bundles.</p>
+          <a href="docs/bundles.html">Work with bundles <span aria-hidden="true">→</span></a>
+        </article>
+        <article class="card">
+          <span class="label">02 / Search</span>
+          <h3>Find the right passage</h3>
+          <p>Match exact identifiers and paraphrased ideas in the same search. Results name the source, heading, and line range so an agent can cite or expand a passage.</p>
+          <a href="docs/search.html">Explore retrieval <span aria-hidden="true">→</span></a>
+        </article>
+        <article class="card">
+          <span class="label">03 / Connect</span>
+          <h3>Works with your harness</h3>
+          <p>Connect an MCP client to read and update project knowledge, discover skills, and review changes against your styleguide. Craft can use Argosy directly.</p>
+          <a href="docs/mcp.html">Connect a client <span aria-hidden="true">→</span></a>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <p>Argosy · Apache-2.0</p>
+      <nav aria-label="Footer navigation">
+        <a href="docs/specification.html">Format specification</a>
+        <a href="https://crates.io/crates/argosy">crates.io</a>
+        <a href="https://github.com/craft-build/argosy">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

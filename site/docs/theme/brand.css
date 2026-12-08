@@ -1,0 +1,13 @@
+:root {
+  --ink: #081318;
+  --panel: #0d1c23;
+  --raised: #13272f;
+  --line: #2a444b;
+  --text: #e9f2ec;
+  --muted: #adbfbc;
+  --accent: #83e4c9;
+  --gold: #e8c28b;
+  --display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --body: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
