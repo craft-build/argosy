@@ -1,8 +1,10 @@
 //! Which superseded local versions stay on disk.
 //!
 //! With agents editing memory many times an hour, "the last three" can span
-//! minutes. So the count rule is joined by an age rule: the last version of
-//! each day survives for a fortnight.
+//! minutes. So the count rule is joined by an age rule: the last version
+//! written on each day survives for a fortnight. A day's last version is the
+//! one it ended on, so the day is the one the version was written on, not the
+//! one it was replaced on.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
@@ -17,8 +19,9 @@ pub(super) const KEPT_DAYS: u32 = 14;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The versions to keep, newest first: the newest [`KEPT_PREVIOUS`], plus the
-/// newest one saved on each of the last [`KEPT_DAYS`] days. A version saved
-/// after `now`, by a clock that has since moved back, counts as brand new.
+/// newest one written on each of the last [`KEPT_DAYS`] days. A version
+/// written after `now`, by a clock that has since moved back, counts as brand
+/// new.
 pub(super) fn keep(previous: &[Version], now: SystemTime) -> Vec<Version> {
     let mut days: BTreeSet<u64> = BTreeSet::new();
     previous
@@ -26,16 +29,16 @@ pub(super) fn keep(previous: &[Version], now: SystemTime) -> Vec<Version> {
         .copied()
         .enumerate()
         .filter(|(index, version)| {
-            let newest_of_day = days.insert(day(version.saved));
-            *index < KEPT_PREVIOUS || (newest_of_day && age(version.saved, now) < DAY * KEPT_DAYS)
+            let newest_of_day = days.insert(day(version.since));
+            *index < KEPT_PREVIOUS || (newest_of_day && age(version.since, now) < DAY * KEPT_DAYS)
         })
         .map(|(_, version)| version)
         .collect()
 }
 
-/// How long ago `saved` was; never negative.
-fn age(saved: SystemTime, now: SystemTime) -> Duration {
-    now.duration_since(saved).unwrap_or_default()
+/// How long ago `version` was written; never negative.
+fn age(since: SystemTime, now: SystemTime) -> Duration {
+    now.duration_since(since).unwrap_or_default()
 }
 
 /// The UTC day `time` falls on, as a count from the epoch.
