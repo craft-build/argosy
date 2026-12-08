@@ -540,7 +540,8 @@ fn kill_child() {
     };
     let store = Store::open(Path::new(&root).join("store")).unwrap();
     let me = std::process::id();
-    for i in 0u64.. {
+    let mut i = 0u64;
+    loop {
         match role.as_str() {
             "pull" => {
                 let bundle = vec![file("a.md", &format!("{me} {i}").repeat(500))];
@@ -569,6 +570,7 @@ fn kill_child() {
                 writeln!(acks, "{path}").unwrap();
             }
         }
+        i += 1;
     }
 }
 
