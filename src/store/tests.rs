@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, thread};
 
 use super::*;
@@ -539,7 +539,13 @@ fn kill_child() {
         return;
     };
     let store = Store::open(Path::new(&root).join("store")).unwrap();
-    let me = std::process::id();
+    // Windows hands a killed process's id to its replacement readily, so the
+    // start time tells the children apart.
+    let started = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let me = format!("{:x}{started:x}", std::process::id());
     let mut i = 0u64;
     loop {
         match role.as_str() {
