@@ -3,6 +3,13 @@
 //! unless configured.
 //!
 //! Confidence is never reinterpreted; providers compute it differently.
+//!
+//! Prompt shape, for the marker-readout families (laya): name every state
+//! field a question reads in backticks, as `laya.presets` do, and put the
+//! text the model must judge in the instruction or in described `choice`
+//! options — a yes/no asked about a JSON blob whose relevant field the
+//! instruction never names scores ~uniformly. Prefer concrete questions
+//! ("does `code` delete files") to abstract ones ("is it safe").
 
 mod budget;
 #[cfg(feature = "decision-tract")]
@@ -51,6 +58,9 @@ pub enum Question {
         criteria: Vec<String>,
     },
     /// A calibrated yes/no probability.
+    ///
+    /// Read it back through [`DecisionResponse::primary`] (the `noul` key,
+    /// P(yes)), never through [`DecisionResponse::answer_confidence`].
     Noul { instructions: String },
 }
 
@@ -160,8 +170,12 @@ impl DecisionResponse {
     }
 
     /// The reported answer probability for `question`, when the server
-    /// provides one. This is the calibrated quantity to threshold on; the
-    /// generic `confidence` field is not comparable across providers.
+    /// provides one. For a `choice` this is the probability mass on the
+    /// chosen option — the quantity to gate a selection on. For a `noul`
+    /// it is *not* P(yes): laya-serve reports `max(p, 1−p)`, the mass on
+    /// whichever answer was given (always ≥ 0.5), and its scale has moved
+    /// between releases — threshold [`Self::primary`] instead. The generic
+    /// `confidence` field is not comparable across providers.
     pub fn answer_confidence(&self, question: &str) -> Option<f32> {
         let answer = self.answer(question)?;
         CONFIDENCE_KEYS.iter().find_map(|key| {

@@ -897,7 +897,7 @@ fn assess_finding(
         .ask(
             "support",
             Question::choice(
-                "Is the reported defect actually present in the code shown?",
+                "Is the defect described in `reported_finding` present in `code`?",
                 [
                     ("A", "the defect is present in the code"),
                     ("B", "the code does not support the reported defect"),
@@ -907,7 +907,7 @@ fn assess_finding(
         .ask(
             "severity",
             Question::choice(
-                "How severe is the reported defect?",
+                "How severe is the defect described in `reported_finding`, given `code`?",
                 [
                     (
                         "P0",

@@ -1193,27 +1193,19 @@ fn rerank_rules(
         return;
     }
 
-    let mut rules = serde_json::Map::new();
-    for hit in hits.iter().take(n) {
-        let mut text = hit.description.clone().unwrap_or_default();
-        if let Some(good) = &hit.good {
-            text.push_str("\nExample that follows the rule:\n");
-            text.push_str(good);
-        }
-        rules.insert(hit.uri.clone(), serde_json::Value::String(text));
-    }
-    let state = serde_json::json!({
-        "code_under_review": query,
-        "candidate_rules": serde_json::Value::Object(rules),
-    });
-
-    let mut request = DecisionRequest::new(state);
+    // Each rule's text goes in its instruction, named against the state
+    // field the way laya's presets name theirs. With the text buried in
+    // the state and only the URI in the question, laya scores every rule
+    // ~0.7 whatever the code is. Keep this exact wording and leave the
+    // `good` example out: both variants measured worse.
+    let mut request =
+        DecisionRequest::new(serde_json::json!({ "code_under_review": query }));
     for (index, hit) in hits.iter().take(n).enumerate() {
         request = request.ask(
             format!("rule_{index}"),
             Question::noul(format!(
-                "Does rule `{}` apply to the code under review? Report the probability that it applies.",
-                hit.uri
+                "Does the rule described in `rule` apply to the code in `code_under_review`? Rule: {}",
+                hit.description.as_deref().unwrap_or_default()
             )),
         );
     }
@@ -1325,5 +1317,54 @@ mod tests {
             ["u0", "u1"]
         );
         assert!(hits.iter().all(|h| h.applicability.is_none()));
+    }
+
+    #[test]
+    fn rerank_asks_about_each_rule_by_its_description() {
+        struct Capturing(std::sync::Mutex<Option<DecisionRequest>>);
+        impl DecisionProvider for Capturing {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
+                *self.0.lock().unwrap() = Some(request.clone());
+                Ok(serde_json::from_value(serde_json::json!({ "answers": {} })).unwrap())
+            }
+        }
+
+        let decision = Capturing(std::sync::Mutex::new(None));
+        let mut hits = vec![
+            hit("argosy://a/alpha", "alpha rule text"),
+            hit("argosy://a/beta", "beta rule text"),
+            hit("argosy://a/gamma", "gamma rule text"),
+        ];
+        hits[1].good = Some("fn good_example() {}".to_string());
+        rerank_rules(&decision, "some code", &mut hits);
+
+        let request = decision.0.into_inner().unwrap().expect("one request");
+        assert_eq!(
+            request.state,
+            serde_json::json!({ "code_under_review": "some code" }),
+            "the state is the code alone; rule text travels in the instructions"
+        );
+        assert_eq!(request.questions.len(), hits.len());
+        for (index, candidate) in hits.iter().enumerate() {
+            let question = &request.questions[&format!("rule_{index}")];
+            assert_eq!(question["type"], "noul");
+            let instructions = question["instructions"].as_str().unwrap();
+            assert!(instructions.contains("`code_under_review`"));
+            let description = candidate.description.as_deref().unwrap();
+            assert!(instructions.contains(description), "rule {index} carries its own text");
+            for other in hits.iter().filter(|other| other.uri != candidate.uri) {
+                let other_text = other.description.as_deref().unwrap();
+                assert!(!instructions.contains(other_text));
+            }
+            assert!(!instructions.contains(&candidate.uri), "the URI is not the question");
+        }
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(
+            !wire.contains("good_example"),
+            "the `good` example stays on the hit, out of the prompt"
+        );
     }
 }

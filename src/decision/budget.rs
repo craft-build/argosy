@@ -218,11 +218,13 @@ mod tests {
     fn sample_request() -> super::super::DecisionRequest {
         super::super::DecisionRequest::new(serde_json::json!({
             "code_under_review": "fn main() { println!(\"hi\"); }",
-            "candidate_rules": {"rule/a": "prefer explicit types"},
         }))
         .ask(
             "rule_0",
-            super::super::Question::noul("Does rule `rule/a` apply to the code under review?"),
+            super::super::Question::noul(
+                "Does the rule described in `rule` apply to the code in `code_under_review`? \
+                 Rule: prefer explicit types",
+            ),
         )
     }
 
@@ -244,12 +246,8 @@ mod tests {
         assert!(code.contains("chars cut…"), "the oversized field is marked");
         assert!(code.contains("let x = 1;"));
         assert_eq!(
-            request.state["candidate_rules"]["rule/a"].as_str(),
-            Some("prefer explicit types")
-        );
-        assert_eq!(
             request.questions["rule_0"]["instructions"].as_str(),
-            Some("Does rule `rule/a` apply to the code under review?")
+            Some("Does the rule described in `rule` apply to the code in `code_under_review`? Rule: prefer explicit types")
         );
     }
 
