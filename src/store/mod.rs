@@ -101,6 +101,48 @@ pub struct Bundle {
     pub pack: Pack,
 }
 
+/// The local bundle as a [`Store::commit_local`] closure sees it: read while
+/// the project lock is held, so nothing can change it before the edits
+/// computed from it are applied.
+#[derive(Debug)]
+pub struct LocalContent<'a> {
+    files: &'a BTreeMap<String, PackFile>,
+}
+
+impl<'a> LocalContent<'a> {
+    /// The content at `path`.
+    pub fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(|file| file.bytes.as_slice())
+    }
+
+    /// The digest of the content at `path`: what [`Expect::Is`] checks.
+    pub fn digest(&self, path: &str) -> Option<Digest> {
+        self.files.get(path).map(|file| Digest::of(&file.bytes))
+    }
+
+    /// Every path, sorted.
+    pub fn paths(&self) -> impl Iterator<Item = &'a str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// Whether the bundle has no files.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// What [`Store::commit_local`] did: the bundle's new pack, the paths its
+/// edits touched, and the closure's own result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit<T> {
+    /// The pack now listed as the local bundle.
+    pub pack: Digest,
+    /// Each edited path, once, in the order the edits named them.
+    pub applied: Vec<String>,
+    /// What the closure returned.
+    pub value: T,
+}
+
 /// Everything one project can see, at one moment.
 ///
 /// Scoping is structural: a bundle outside the two manifests is never opened,
@@ -322,12 +364,22 @@ impl Store {
         Ok(found)
     }
 
-    /// Applies `edits` to the project's local bundle, all or nothing, creating
+    /// Applies edits to the project's local bundle, all or nothing, creating
     /// the bundle on first use. Only writers of the same project wait.
+    ///
+    /// `edit` runs with the project lock held and sees the bundle's current
+    /// content, so an edit computed from a document is computed from the
+    /// latest version of it, not from what an earlier read saw. The
+    /// expectations on the edits it returns are then checked here, whatever
+    /// the closure did; a failed one changes nothing.
     ///
     /// When this returns `Ok`, the change is on disk and visible to every
     /// process.
-    pub fn commit_local(&self, slug: &str, edits: Vec<Edit>) -> Result<Digest> {
+    pub fn commit_local<T>(
+        &self,
+        slug: &str,
+        edit: impl FnOnce(&LocalContent<'_>) -> Result<(T, Vec<Edit>)>,
+    ) -> Result<Commit<T>> {
         let (_project, dir) = self.lock_project(slug)?;
         let packs = dir.join("packs");
         let mut manifest = Manifest::load(&dir)?;
@@ -339,6 +391,8 @@ impl Store {
                 .collect(),
             None => BTreeMap::new(),
         };
+        let (value, edits) = edit(&LocalContent { files: &content })?;
+        let mut applied: Vec<String> = Vec::new();
         for edit in edits {
             let (path, expect) = match &edit {
                 Edit::Put { file, expect } => (file.path.clone(), *expect),
@@ -353,6 +407,9 @@ impl Store {
             if !met || (matches!(edit, Edit::Delete { .. }) && found.is_none()) {
                 return Err(StoreError::Conflict { path, found });
             }
+            if !applied.contains(&path) {
+                applied.push(path.clone());
+            }
             match edit {
                 Edit::Put { file, .. } => content.insert(path, file),
                 Edit::Delete { .. } => content.remove(&path),
@@ -360,8 +417,13 @@ impl Store {
         }
 
         let id = Pack::write(&packs, content.into_values().collect())?;
+        let commit = Commit {
+            pack: id,
+            applied,
+            value,
+        };
         if manifest.local == Some(id) {
-            return Ok(id);
+            return Ok(commit);
         }
         if let Some(old) = manifest.local.replace(id) {
             manifest.previous.retain(|kept| *kept != id && *kept != old);
@@ -379,7 +441,14 @@ impl Store {
             .collect();
         let _ = files::sweep(&packs, &keep);
         let _ = files::sweep(&dir.join("index"), &keep);
-        Ok(id)
+        Ok(commit)
+    }
+
+    /// [`Store::commit_local`] for edits computed from content read before
+    /// the lock was taken. The [`Expect`] on each edit is what stands between
+    /// that read and another session's write in between.
+    pub fn commit_local_edits(&self, slug: &str, edits: Vec<Edit>) -> Result<Commit<()>> {
+        self.commit_local(slug, |_| Ok(((), edits)))
     }
 
     /// Deletes shared packs, and their index segments, that no manifest lists.

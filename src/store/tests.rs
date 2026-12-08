@@ -198,7 +198,7 @@ fn a_project_never_sees_another_projects_bundles() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let secret = put("memory/secret.md", "private", Expect::Absent);
-    store.commit_local("one", vec![secret]).unwrap();
+    store.commit_local_edits("one", vec![secret]).unwrap();
     store
         .install_project("one", "team", None, vec![file("a.md", "team")])
         .unwrap();
@@ -211,11 +211,11 @@ fn local_edits_are_atomic_and_detect_conflicts() {
     let scratch = Scratch::new();
     let store = scratch.store();
     store
-        .commit_local("p", vec![put("memory/a.md", "one", Expect::Absent)])
+        .commit_local_edits("p", vec![put("memory/a.md", "one", Expect::Absent)])
         .unwrap();
     let seen = Expect::Is(Digest::of(b"one"));
     store
-        .commit_local("p", vec![put("memory/a.md", "two", seen)])
+        .commit_local_edits("p", vec![put("memory/a.md", "two", seen)])
         .unwrap();
 
     // A second session still holding "one" must not overwrite "two", and the
@@ -224,7 +224,7 @@ fn local_edits_are_atomic_and_detect_conflicts() {
         put("memory/b.md", "new", Expect::Absent),
         put("memory/a.md", "three", seen),
     ];
-    let error = store.commit_local("p", stale).unwrap_err();
+    let error = store.commit_local_edits("p", stale).unwrap_err();
     assert!(matches!(error, StoreError::Conflict { .. }), "{error}");
     let snapshot = store.snapshot("p").unwrap();
     let pack = &find(&snapshot, Origin::Local).pack;
@@ -235,9 +235,13 @@ fn local_edits_are_atomic_and_detect_conflicts() {
         path: path.to_string(),
         expect: Expect::Any,
     };
-    assert!(store.commit_local("p", vec![delete("nope.md")]).is_err());
+    assert!(
+        store
+            .commit_local_edits("p", vec![delete("nope.md")])
+            .is_err()
+    );
     store
-        .commit_local("p", vec![delete("memory/a.md")])
+        .commit_local_edits("p", vec![delete("memory/a.md")])
         .unwrap();
     let after = store.snapshot("p").unwrap();
     assert!(find(&after, Origin::Local).pack.entries().is_empty());
@@ -247,12 +251,49 @@ fn local_edits_are_atomic_and_detect_conflicts() {
 }
 
 #[test]
+fn an_edit_computed_under_the_lock_sees_the_latest_version() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let (holding, held) = std::sync::mpsc::channel();
+    let first = {
+        let writer = store.clone();
+        thread::spawn(move || {
+            writer
+                .commit_local("p", |content| {
+                    assert!(content.get("memory/a.md").is_none(), "no lock was held");
+                    let _ = holding.send(());
+                    thread::sleep(Duration::from_millis(300));
+                    Ok((
+                        (),
+                        vec![put("memory/a.md", "from the first session", Expect::Absent)],
+                    ))
+                })
+                .unwrap()
+        })
+    };
+    // The first session is inside its closure, so it holds the project lock.
+    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    let second = thread::spawn(move || {
+        store
+            .commit_local("p", |content| {
+                Ok((content.get("memory/a.md").unwrap().to_vec(), vec![]))
+            })
+            .unwrap()
+    });
+    let (first, second) = (first.join().unwrap(), second.join().unwrap());
+    assert_eq!(second.value, b"from the first session");
+    assert_eq!(second.pack, first.pack);
+    assert_eq!(second.applied, Vec::<String>::new());
+    assert_eq!(first.applied, ["memory/a.md"]);
+}
+
+#[test]
 fn recent_local_versions_are_kept_and_older_ones_go() {
     let scratch = Scratch::new();
     let store = scratch.store();
     for i in 0..10 {
         let edit = put("memory/a.md", &format!("v{i}"), Expect::Any);
-        store.commit_local("p", vec![edit]).unwrap();
+        store.commit_local_edits("p", vec![edit]).unwrap();
     }
     let manifest = store.snapshot("p").unwrap().project;
     assert_eq!(manifest.generation, 10);
@@ -272,7 +313,7 @@ fn recent_local_versions_are_kept_and_older_ones_go() {
 
     // An edit that changes nothing is not a new version.
     let same = put("memory/a.md", "v9", Expect::Any);
-    store.commit_local("p", vec![same]).unwrap();
+    store.commit_local_edits("p", vec![same]).unwrap();
     assert_eq!(store.snapshot("p").unwrap().project.generation, 10);
 }
 
@@ -339,11 +380,11 @@ fn a_newer_format_is_reported_and_left_alone() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let edit = || vec![put("a.md", "x", Expect::Any)];
-    store.commit_local("p", edit()).unwrap();
+    store.commit_local_edits("p", edit()).unwrap();
     let path = store.project_dir("p").unwrap().join("MANIFEST");
     let newer = "argosy-manifest 2\nsomething else\n";
     fs::write(&path, newer).unwrap();
-    let error = store.commit_local("p", edit()).unwrap_err();
+    let error = store.commit_local_edits("p", edit()).unwrap_err();
     assert!(matches!(
         error,
         StoreError::UnsupportedVersion { version: 2, .. }
@@ -438,7 +479,7 @@ fn unsafe_names_and_paths_are_refused() {
             .collect();
         assert!(
             matches!(
-                store.commit_local("p", edits),
+                store.commit_local_edits("p", edits),
                 Err(StoreError::InvalidPath { .. })
             ),
             "{paths:?}"
@@ -517,7 +558,7 @@ fn a_project_writes_while_shared_content_is_locked() {
     let worker = store.clone();
     thread::spawn(move || {
         let edit = put("memory/a.md", "x", Expect::Absent);
-        let result = worker.commit_local("p", vec![edit]);
+        let result = worker.commit_local_edits("p", vec![edit]);
         let seen = worker.snapshot("p").map(|s| s.bundles.len());
         let _ = done.send((result.is_ok(), seen.unwrap_or(0)));
     });
@@ -566,7 +607,7 @@ fn kill_child() {
             slug => {
                 let path = format!("memory/{me}-{i}.md");
                 let edit = put(&path, &path.repeat(20), Expect::Absent);
-                store.commit_local(slug, vec![edit]).unwrap();
+                store.commit_local_edits(slug, vec![edit]).unwrap();
                 // Acknowledged only once the store said yes.
                 let mut acks = fs::OpenOptions::new()
                     .create(true)
