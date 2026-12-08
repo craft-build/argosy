@@ -49,7 +49,7 @@ use std::time::SystemTime;
 pub use digest::Digest;
 pub use error::{Result, StoreError};
 pub use index::{IndexSegment, IndexSpec, Passage, PassageInput};
-pub use manifest::{Import, Local, Manifest, Version};
+pub use manifest::{Import, Integrity, Local, Manifest, Pin, Version};
 pub use pack::{Pack, PackDiff, PackEntry, PackFile};
 
 use error::io_at;
@@ -95,8 +95,8 @@ pub struct Bundle {
     pub name: Option<String>,
     /// Which scope lists the bundle.
     pub origin: Origin,
-    /// The source commit of a pulled bundle.
-    pub commit: Option<String>,
+    /// What was pulled for a pulled bundle; `None` for the local one.
+    pub pin: Option<Pin>,
     /// The bundle's content.
     pub pack: Pack,
 }
@@ -267,7 +267,7 @@ impl Store {
             bundles.push(Bundle {
                 name: None,
                 origin: Origin::Local,
-                commit: None,
+                pin: None,
                 pack: Pack::open(&self.area(slug, Origin::Local)?.join("packs"), local.pack)?,
             });
         }
@@ -276,7 +276,7 @@ impl Store {
                 bundles.push(Bundle {
                     name: Some(name.clone()),
                     origin,
-                    commit: import.commit.clone(),
+                    pin: Some(import.pin.clone()),
                     pack: Pack::open(&self.shared().join("packs"), import.pack)?,
                 });
             }
@@ -293,17 +293,12 @@ impl Store {
         )
     }
 
-    /// Installs or replaces a bundle every project sees.
-    ///
-    /// The caller has already verified `files` against the bundle's sidecar.
-    pub fn install_global(
-        &self,
-        name: &str,
-        commit: Option<&str>,
-        files: Vec<PackFile>,
-    ) -> Result<Digest> {
+    /// Installs or replaces a bundle every project sees, recording `pin` as
+    /// what was pulled. The caller has already verified `files` against the
+    /// bundle's sidecar, and says so in `pin`.
+    pub fn install_global(&self, name: &str, pin: Pin, files: Vec<PackFile>) -> Result<Digest> {
         let _shared = self.lock_shared()?;
-        self.install(&self.global_dir(), name, commit, files)
+        self.install(&self.global_dir(), name, pin, files)
     }
 
     /// Installs or replaces a bundle only `slug` sees. Its storage is still
@@ -313,30 +308,21 @@ impl Store {
         &self,
         slug: &str,
         name: &str,
-        commit: Option<&str>,
+        pin: Pin,
         files: Vec<PackFile>,
     ) -> Result<Digest> {
         let _shared = self.lock_shared()?;
         let (_project, dir) = self.lock_project(slug)?;
-        self.install(&dir, name, commit, files)
+        self.install(&dir, name, pin, files)
     }
 
-    fn install(
-        &self,
-        scope: &Path,
-        name: &str,
-        commit: Option<&str>,
-        files: Vec<PackFile>,
-    ) -> Result<Digest> {
+    fn install(&self, scope: &Path, name: &str, pin: Pin, files: Vec<PackFile>) -> Result<Digest> {
+        Manifest::check_import(name, &pin)?;
         let mut manifest = Manifest::load(scope)?;
         let pack = Pack::write(&self.shared().join("packs"), files)?;
-        manifest.imports.insert(
-            name.to_string(),
-            Import {
-                pack,
-                commit: commit.map(str::to_string),
-            },
-        );
+        manifest
+            .imports
+            .insert(name.to_string(), Import { pack, pin });
         manifest.commit(scope)?;
         Ok(pack)
     }

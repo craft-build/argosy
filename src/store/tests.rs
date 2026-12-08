@@ -42,6 +42,16 @@ fn file(path: &str, text: &str) -> PackFile {
     }
 }
 
+/// A pin on `commit`, padded to a full object id, from a made-up URL.
+fn pinned(commit: &str) -> Pin {
+    Pin {
+        url: format!("https://github.com/acme/{commit}"),
+        reference: "main".to_string(),
+        commit: format!("{commit:0<40}"),
+        integrity: Integrity::Verified,
+    }
+}
+
 fn put(path: &str, text: &str, expect: Expect) -> Edit {
     Edit::Put {
         file: file(path, text),
@@ -106,7 +116,7 @@ fn a_second_project_embeds_nothing() {
     let store = scratch.store();
     let rules = || vec![file("argosy.md", "rules"), file("document/a.md", "alpha")];
     store
-        .install_global("rules", Some("abc123"), rules())
+        .install_global("rules", pinned("abc123"), rules())
         .unwrap();
 
     let one = store.snapshot("one").unwrap();
@@ -124,7 +134,7 @@ fn a_second_project_embeds_nothing() {
 
     // The same content imported by one project only shares storage too.
     store
-        .install_project("three", "mine", None, rules())
+        .install_project("three", "mine", pinned(""), rules())
         .unwrap();
     let three = store.snapshot("three").unwrap();
     let import = find(&three, Origin::Project);
@@ -139,7 +149,7 @@ fn an_update_embeds_only_changed_text() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let old = vec![file("a.md", "same"), file("b.md", "before")];
-    store.install_global("rules", None, old).unwrap();
+    store.install_global("rules", pinned(""), old).unwrap();
     let before = store.snapshot("p").unwrap();
     let old = store
         .ensure_index(
@@ -157,7 +167,7 @@ fn an_update_embeds_only_changed_text() {
         file("b.md", "after"),
         file("c.md", "after"),
     ];
-    store.install_global("rules", None, new).unwrap();
+    store.install_global("rules", pinned(""), new).unwrap();
     assert!(!store.is_current("p", &before).unwrap());
     let after = store.snapshot("p").unwrap();
     let segment = store
@@ -201,7 +211,7 @@ fn a_project_never_sees_another_projects_bundles() {
     let secret = put("memory/secret.md", "private", Expect::Absent);
     store.commit_local_edits("one", vec![secret]).unwrap();
     store
-        .install_project("one", "team", None, vec![file("a.md", "team")])
+        .install_project("one", "team", pinned(""), vec![file("a.md", "team")])
         .unwrap();
     assert_eq!(store.snapshot("one").unwrap().bundles.len(), 2);
     assert!(store.snapshot("two").unwrap().bundles.is_empty());
@@ -506,7 +516,9 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let content = || vec![file("a.md", "some content")];
-    store.install_global("rules", None, content()).unwrap();
+    store
+        .install_global("rules", pinned(""), content())
+        .unwrap();
     let snapshot = store.snapshot("p").unwrap();
     let global = find(&snapshot, Origin::Global);
     let built = store
@@ -539,7 +551,9 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
         assert!(read.is_err(), "a flipped bit at byte {at} went unnoticed");
     }
     // Pulling the same bundle again repairs it.
-    store.install_global("rules", None, content()).unwrap();
+    store
+        .install_global("rules", pinned(""), content())
+        .unwrap();
     assert_eq!(fs::read(pack).unwrap(), good);
 
     // A pack another format version wrote is not repaired but reported, and
@@ -547,7 +561,9 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
     let mut newer = good.clone();
     newer[8..12].copy_from_slice(&2u32.to_le_bytes());
     fs::write(pack, &newer).unwrap();
-    let error = store.install_global("rules", None, content()).unwrap_err();
+    let error = store
+        .install_global("rules", pinned(""), content())
+        .unwrap_err();
     assert!(
         matches!(error, StoreError::UnsupportedVersion { version: 2, .. }),
         "{error}"
@@ -579,17 +595,88 @@ fn a_newer_or_older_format_is_reported_and_left_alone() {
 }
 
 #[test]
+fn a_manifest_holds_the_whole_pin_and_refuses_a_damaged_one() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let mut pin = pinned("9f1c0b7a");
+    pin.url = "git@github.com:acme/rules.git".to_string();
+    pin.integrity = Integrity::NoSidecar;
+    let pack = store
+        .install_global("rules", pin.clone(), vec![file("a.md", "a")])
+        .unwrap();
+    let manifest = store.snapshot("p").unwrap().global;
+    assert_eq!(manifest.imports["rules"].pin, pin);
+    assert_eq!(pin.integrity.to_string(), "no sidecar");
+
+    // A pin that cannot be written back as a manifest line stores nothing.
+    let unwritable = [
+        Pin {
+            commit: "9F1C0B7A".to_string(),
+            ..pin.clone()
+        },
+        Pin {
+            commit: "9f1c0b7a".to_string(),
+            ..pin.clone()
+        },
+        Pin {
+            url: "has a space".to_string(),
+            ..pin.clone()
+        },
+        Pin {
+            reference: String::new(),
+            ..pin.clone()
+        },
+    ];
+    for bad in unwritable {
+        let error = store
+            .install_global("rules", bad, vec![file("b.md", "b")])
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidName { .. }), "{error}");
+    }
+    assert_eq!(store.snapshot("p").unwrap().global, manifest);
+
+    // A manifest whose import line has the wrong words is damaged.
+    let path = store.root.join("global/MANIFEST");
+    let good = fs::read_to_string(&path).unwrap();
+    let base = format!("import rules {pack} https://github.com/acme/rules main");
+    let commit = pin.commit;
+    for line in [
+        base.clone(),
+        format!("{base} {commit}"),
+        format!("{base} {commit} verified extra"),
+        format!("{base} {commit} no"),
+        format!("{base} {commit} sidecar"),
+        format!("{base} {commit} no sidecar more"),
+    ] {
+        let body = format!("argosy-manifest 2\ngeneration 7\n{line}");
+        let line = format!("{body}\nchecksum {}\n", Digest::of(body.as_bytes()));
+        fs::write(&path, &line).unwrap();
+        let error = store.snapshot("p").unwrap_err();
+        assert!(
+            matches!(error, StoreError::Corrupt { .. }),
+            "{line:?}: {error}"
+        );
+    }
+    fs::write(&path, good).unwrap();
+    assert_eq!(store.snapshot("p").unwrap().global, manifest);
+}
+
+#[test]
 fn garbage_collection_keeps_everything_still_listed() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let bundle = |text: &str| vec![file("a.md", text)];
-    store.install_global("g", None, bundle("old")).unwrap();
-    store.install_global("g", None, bundle("new")).unwrap();
     store
-        .install_project("p", "i", None, bundle("import"))
+        .install_global("g", pinned(""), bundle("old"))
         .unwrap();
     store
-        .install_project("q", "i", None, bundle("import"))
+        .install_global("g", pinned(""), bundle("new"))
+        .unwrap();
+    store
+        .install_project("p", "i", pinned(""), bundle("import"))
+        .unwrap();
+    store
+        .install_project("q", "i", pinned(""), bundle("import"))
         .unwrap();
     fs::write(store.root.join("projects/.DS_Store"), "").unwrap();
 
@@ -637,17 +724,17 @@ fn unsafe_names_and_paths_are_refused() {
     for path in [
         "", "/a", "../a", "a/../b", "a//b", "a/", "./a", "a\\b", "C:a",
     ] {
-        let error = store.install_global("g", None, vec![file(path, "")]);
+        let error = store.install_global("g", pinned(""), vec![file(path, "")]);
         assert!(
             matches!(error, Err(StoreError::InvalidPath { .. })),
             "{path}"
         );
     }
     let twice = vec![file("a", "1"), file("a", "2")];
-    assert!(store.install_global("g", None, twice).is_err());
+    assert!(store.install_global("g", pinned(""), twice).is_err());
     // `a.b` sorts between `a` and `a/c`.
     let nested = vec![file("a", ""), file("a.b", ""), file("a/c", "")];
-    assert!(store.install_global("g", None, nested).is_err());
+    assert!(store.install_global("g", pinned(""), nested).is_err());
     // Two names that differ only by case are one name on macOS and Windows:
     // a bundle that could not be exported there is refused everywhere.
     for paths in [
@@ -657,7 +744,7 @@ fn unsafe_names_and_paths_are_refused() {
         ["Memory", "memory/a.md"],
     ] {
         let files = paths.iter().map(|path| file(path, "")).collect();
-        let error = store.install_global("g", None, files).unwrap_err();
+        let error = store.install_global("g", pinned(""), files).unwrap_err();
         assert!(matches!(error, StoreError::InvalidPath { .. }), "{paths:?}");
         let edits = paths
             .iter()
@@ -673,7 +760,10 @@ fn unsafe_names_and_paths_are_refused() {
     }
     assert_eq!(store.snapshot("p").unwrap().project, Manifest::default());
     for name in ["", "a b", "a\nlocal", "a/b"] {
-        assert!(store.install_global(name, None, vec![]).is_err(), "{name}");
+        assert!(
+            store.install_global(name, pinned(""), vec![]).is_err(),
+            "{name}"
+        );
     }
     for slug in ["", ".", "..", "a/b", "a\\b"] {
         assert!(store.snapshot(slug).is_err(), "{slug}");
@@ -694,7 +784,7 @@ fn export_restores_the_exact_files() {
         "---\ntype: Note\n---\r\n\u{200b}body\n\n\n",
     );
     let all = vec![text, binary, script];
-    store.install_global("g", None, all.clone()).unwrap();
+    store.install_global("g", pinned(""), all.clone()).unwrap();
     let snapshot = store.snapshot("p").unwrap();
     let pack = &find(&snapshot, Origin::Global).pack;
     let dest = scratch.0.join("out");
@@ -722,7 +812,7 @@ fn a_sidecar_listing_is_enough_to_plan_an_update() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let old = vec![file("a.md", "a"), file("b.md", "b"), file("c.md", "c")];
-    store.install_global("g", None, old).unwrap();
+    store.install_global("g", pinned(""), old).unwrap();
     let listing = [("a.md", "a"), ("b.md", "B"), ("d.md", "d")]
         .map(|(path, text)| (path.to_string(), Digest::of(text.as_bytes())));
     let snapshot = store.snapshot("p").unwrap();
@@ -737,7 +827,7 @@ fn a_project_writes_while_shared_content_is_locked() {
     let scratch = Scratch::new();
     let store = scratch.store();
     store
-        .install_global("g", None, vec![file("a.md", "g")])
+        .install_global("g", pinned(""), vec![file("a.md", "g")])
         .unwrap();
     let held = store.lock_shared().unwrap();
     let (done, finished) = std::sync::mpsc::channel();
@@ -778,8 +868,10 @@ fn kill_child() {
         match role.as_str() {
             "pull" => {
                 let bundle = vec![file("a.md", &format!("{me} {i}").repeat(500))];
-                store.install_global("g", None, bundle.clone()).unwrap();
-                store.install_project("b", "i", None, bundle).unwrap();
+                store
+                    .install_global("g", pinned(""), bundle.clone())
+                    .unwrap();
+                store.install_project("b", "i", pinned(""), bundle).unwrap();
                 store.collect_garbage().unwrap();
             }
             "index" => {
