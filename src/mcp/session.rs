@@ -1198,8 +1198,7 @@ fn rerank_rules(
     // the state and only the URI in the question, laya scores every rule
     // ~0.7 whatever the code is. Keep this exact wording and leave the
     // `good` example out: both variants measured worse.
-    let mut request =
-        DecisionRequest::new(serde_json::json!({ "code_under_review": query }));
+    let mut request = DecisionRequest::new(serde_json::json!({ "code_under_review": query }));
     for (index, hit) in hits.iter().take(n).enumerate() {
         request = request.ask(
             format!("rule_{index}"),
@@ -1354,12 +1353,18 @@ mod tests {
             let instructions = question["instructions"].as_str().unwrap();
             assert!(instructions.contains("`code_under_review`"));
             let description = candidate.description.as_deref().unwrap();
-            assert!(instructions.contains(description), "rule {index} carries its own text");
+            assert!(
+                instructions.contains(description),
+                "rule {index} carries its own text"
+            );
             for other in hits.iter().filter(|other| other.uri != candidate.uri) {
                 let other_text = other.description.as_deref().unwrap();
                 assert!(!instructions.contains(other_text));
             }
-            assert!(!instructions.contains(&candidate.uri), "the URI is not the question");
+            assert!(
+                !instructions.contains(&candidate.uri),
+                "the URI is not the question"
+            );
         }
         let wire = serde_json::to_string(&request).unwrap();
         assert!(

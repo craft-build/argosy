@@ -247,7 +247,9 @@ mod tests {
         assert!(code.contains("let x = 1;"));
         assert_eq!(
             request.questions["rule_0"]["instructions"].as_str(),
-            Some("Does the rule described in `rule` apply to the code in `code_under_review`? Rule: prefer explicit types")
+            Some(
+                "Does the rule described in `rule` apply to the code in `code_under_review`? Rule: prefer explicit types"
+            )
         );
     }
 
