@@ -48,7 +48,7 @@ use std::time::SystemTime;
 
 pub use digest::Digest;
 pub use error::{Result, StoreError};
-pub use index::{IndexSegment, IndexSpec, Passage, PassageInput};
+pub use index::{IndexMode, IndexSegment, IndexSpec, ModelIdentity, Passage, PassageInput};
 pub use manifest::{Import, Integrity, Local, Manifest, Pin, Version};
 pub use pack::{Pack, PackDiff, PackEntry, PackFile};
 
@@ -485,7 +485,7 @@ impl Store {
         spec: &IndexSpec,
     ) -> Result<Option<IndexSegment>> {
         let dir = self.area(slug, bundle.origin)?.join("index");
-        IndexSegment::load(&dir, &bundle.pack, spec)
+        IndexSegment::load(&dir, &bundle.pack, spec, None)
     }
 
     /// Loads `bundle`'s index segment, building it if needed.

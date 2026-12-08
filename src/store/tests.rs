@@ -61,8 +61,8 @@ fn put(path: &str, text: &str, expect: Expect) -> Edit {
 
 fn spec(model: &str) -> IndexSpec {
     IndexSpec {
-        model: model.to_string(),
-        dimensions: 2,
+        identity: ModelIdentity::simple(model),
+        mode: IndexMode::Vectors,
         chunker: "whole-file@1".to_string(),
     }
 }
@@ -202,6 +202,95 @@ fn an_update_embeds_only_changed_text() {
         )
         .unwrap();
     assert_eq!(embedded, 2);
+}
+
+#[test]
+fn every_index_setting_changes_the_spec_id() {
+    let base = spec("m");
+    fn with(identity: ModelIdentity, mode: IndexMode, chunker: &str) -> IndexSpec {
+        IndexSpec {
+            identity,
+            mode,
+            chunker: chunker.to_string(),
+        }
+    }
+    let others = [
+        with(
+            ModelIdentity::simple("n"),
+            IndexMode::Vectors,
+            "whole-file@1",
+        ),
+        with(
+            ModelIdentity {
+                revision: "r1".to_string(),
+                ..base.identity.clone()
+            },
+            IndexMode::Vectors,
+            "whole-file@1",
+        ),
+        with(
+            ModelIdentity {
+                endpoint_hash: "e1".to_string(),
+                ..base.identity.clone()
+            },
+            IndexMode::Vectors,
+            "whole-file@1",
+        ),
+        with(
+            ModelIdentity {
+                document_prefix: "p1".to_string(),
+                ..base.identity.clone()
+            },
+            IndexMode::Vectors,
+            "whole-file@1",
+        ),
+        with(
+            base.identity.clone(),
+            IndexMode::LexicalOnly,
+            "whole-file@1",
+        ),
+        with(base.identity.clone(), IndexMode::Vectors, "whole-file@2"),
+    ];
+    let mut ids: Vec<Digest> = others.iter().map(IndexSpec::id).collect();
+    ids.push(base.id());
+    for (index, id) in ids.iter().enumerate() {
+        assert!(!ids[..index].contains(id), "{index} collides");
+    }
+    assert_eq!(base.model(), "m");
+    assert_eq!(spec("m"), base);
+}
+
+#[test]
+fn a_lexical_only_segment_holds_passages_and_no_vectors() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let bundle = || vec![file("a.md", "alpha"), file("b.md", "beta")];
+    store.install_global("g", pinned(""), bundle()).unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let lexical = IndexSpec {
+        mode: IndexMode::LexicalOnly,
+        ..spec("m")
+    };
+    let segment = store
+        .ensure_index("p", global, &lexical, whole_files, &[], no_embed)
+        .unwrap();
+    assert_eq!(segment.dimensions(), 0);
+    assert!(segment.vector(0).is_empty());
+    assert!(segment.vector(1).is_empty());
+    assert_eq!(segment.passages().len(), 2);
+    assert_eq!(segment.spec(), &lexical);
+    let stored = store.load_index("p", global, &lexical).unwrap().unwrap();
+    assert_eq!(stored, segment);
+    assert!(stored.vector(1).is_empty());
+
+    // A vectors segment for the same model is a different file, built apart.
+    assert!(store.load_index("p", global, &spec("m")).unwrap().is_none());
+    let vectors = store
+        .ensure_index("p", global, &spec("m"), whole_files, &[&stored], fake_embed)
+        .unwrap();
+    assert_eq!(vectors.dimensions(), 2);
+    assert!(store.load_index("p", global, &lexical).unwrap().is_some());
 }
 
 #[test]
