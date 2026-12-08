@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -54,9 +54,14 @@ pub(super) fn create_private_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_private_dir(parent)?;
     }
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     match builder.create(path) {
         Ok(()) => {}
         // Another process got there first.
@@ -109,7 +114,7 @@ pub(super) fn write_atomic(
         drop(file);
         check(&temp)?;
         let target = dir.join(name);
-        fs::rename(&temp, &target).map_err(io_at(&target))
+        replace(&temp, &target).map_err(io_at(&target))
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temp);
@@ -122,6 +127,40 @@ pub(super) fn write_atomic(
     // must be known before a manifest lists the file.
     let _ = sync_dir(dir);
     Ok(())
+}
+
+/// How long [`replace`] keeps trying on Windows.
+#[cfg(windows)]
+const REPLACE_WAIT: Duration = Duration::from_secs(1);
+
+/// Moves `from` onto `to`, replacing it, in one step as far as every reader
+/// can tell.
+///
+/// Windows refuses to replace a file that is open anywhere, even in a reader
+/// that allows deletion, and antivirus scans hold new files the same way.
+/// Readers hold a manifest for microseconds, so the rename is retried until
+/// one lets go.
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    return fs::rename(from, to);
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + REPLACE_WAIT;
+        loop {
+            let error = match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let transient = !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            );
+            if !transient || std::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Deletes the files in `dir` whose name starts with a digest not in `keep`,

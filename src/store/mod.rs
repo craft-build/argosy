@@ -199,7 +199,10 @@ impl Store {
                 }
                 // A pack can be retired between reading the manifest and opening
                 // it. If the manifests moved on, so do we; if not, it is missing.
-                Err(error @ StoreError::MissingPack { .. }) => {
+                // On Windows a deleted file's name lingers while another
+                // process still holds it, and opening it is refused rather
+                // than reported absent.
+                Err(error @ (StoreError::MissingPack { .. } | StoreError::Io { .. })) => {
                     if Manifest::load(&project_dir)? == project
                         && Manifest::load(&self.global_dir())? == global
                     {
