@@ -56,6 +56,13 @@ impl MockEmbedder {
         self
     }
 
+    /// Emits vectors of `dimension` components instead of 128, for the
+    /// width a real model has.
+    pub(crate) fn with_dimension(mut self, dimension: usize) -> Self {
+        self.dimension = dimension;
+        self
+    }
+
     pub(crate) fn embed_calls(&self) -> usize {
         self.embed_calls.get()
     }

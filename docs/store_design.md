@@ -197,26 +197,28 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 
 ## What is built
 
-`src/store/` holds the format, scopes, locks, atomic writes and cleanup: about 2,400 lines, plus 1,500 lines of tests. It needs no new dependency, and **nothing in Argosy uses it yet**, so it changes no behaviour.
+`src/store/` holds the format, scopes, locks, atomic writes, cleanup and both search legs: about 4,000 lines, a third of it FTS5's tokenizer tables, plus 3,000 lines of tests. It needs no new dependency, and **nothing in Argosy uses it yet**, so it changes no behaviour.
 
 | Included | Not included yet |
 |---|---|
-| Packs, index segments, manifests | BM25 and vector search |
-| Scopes, locks, shared storage, cleanup | Wiring into `pull`, `update` and the MCP tools |
-| Local edits with conflict detection and history | Migration from today's files |
-| Vector reuse, batched embedding with a resumable journal, export, sidecar comparison | Partial-fetch tools |
+| Packs, index segments, manifests | Wiring into `pull`, `update` and the MCP tools |
+| Scopes, locks, shared storage, cleanup | Migration from today's files |
+| Local edits with conflict detection and history | Partial-fetch tools |
+| Vector reuse, batched embedding with a resumable journal, export, sidecar comparison | |
+| BM25 and vector search over segments, with SQLite's rankings | |
 
 **Tested in CI on Linux, macOS and Windows:**
 - The store tests run on all three, including a run that kills writer and indexer processes at random while readers check every pack and index.
 - Flipping any single bit of a pack or index file is detected, and so is a torn or altered journal record.
+- The tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point, and both legs give SQLite's hits, scores and order on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`.
 
 **Not tested:**
 - **Power loss.** The code flushes in the right order, but tests only kill processes.
-- **Large stores.** Only the prototype numbers above exist; the real code has not been measured.
+- **Large stores.** Only the prototype numbers above exist; a timing gate against SQLite at 1,000 and 5,000 passages runs on demand.
 
 ## Remaining risks
 
-- The tokenizer and BM25 must match or beat today's FTS5 ranking.
+- The tokenizer and BM25 match today's FTS5 ranking: a differential test runs the same corpora through SQLite and the segments and gets the same hits, scores and order, and a sweep shows the tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point. The tables come from SQLite 3.54.1; a newer SQLite with new Unicode tables would need the tables retranscribed to stay equal.
 - Each local edit rewrites that project's pack and index. This is cheap up to about 5,000 passages; far beyond that, reconsider the design.
 - Network drives are not supported, because their locks and renames are unreliable.
 

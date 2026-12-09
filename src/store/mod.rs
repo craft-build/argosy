@@ -41,8 +41,10 @@ mod journal;
 mod manifest;
 mod pack;
 mod retention;
+mod search;
 #[cfg(test)]
 mod tests;
+mod unicode61;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -52,9 +54,12 @@ use std::time::SystemTime;
 
 pub use digest::Digest;
 pub use error::{Result, StoreError};
-pub use index::{IndexMode, IndexSegment, IndexSpec, ModelIdentity, Passage, PassageInput};
+pub use index::{
+    ConceptFields, IndexMode, IndexSegment, IndexSpec, ModelIdentity, Passage, PassageInput,
+};
 pub use manifest::{Import, Integrity, Local, Manifest, Pin, Version};
 pub use pack::{Pack, PackDiff, PackEntry, PackFile};
+pub use search::{Hit, Visible, lexical_leg, vector_leg};
 
 use error::io_at;
 use files::FileLock;
