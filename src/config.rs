@@ -101,6 +101,8 @@ use snafu::ResultExt;
 
 #[cfg(feature = "decision-tract")]
 use crate::decision::preset::{self, Preset};
+#[cfg(feature = "default-index")]
+use animist::provider::bedrock::{CohereInputType, EmbeddingProtocol};
 #[cfg(feature = "decision-tract")]
 use animist::provider::tract::TractRuntime;
 
@@ -310,6 +312,38 @@ impl RemoteEmbeddingConfig {
             RemoteEmbeddingConfig::Omlx(remote) => remote.dimensions,
             RemoteEmbeddingConfig::Synthetic(remote) => remote.dimensions,
             RemoteEmbeddingConfig::Bedrock(remote) => remote.dimensions,
+        }
+    }
+
+    /// The endpoint the server is asked at, as configured: `client.base_url`
+    /// for the HTTP providers, Bedrock's optional `endpoint_url` (`None` is
+    /// the SDK's region default). Part of the model identity, as a hash.
+    pub fn endpoint(&self) -> Option<&str> {
+        match self {
+            RemoteEmbeddingConfig::LlamaCpp(remote) => Some(&remote.client.base_url),
+            RemoteEmbeddingConfig::Ollama(remote) => Some(&remote.client.base_url),
+            RemoteEmbeddingConfig::Omlx(remote) => Some(&remote.client.base_url),
+            RemoteEmbeddingConfig::Synthetic(remote) => Some(&remote.client.base_url),
+            RemoteEmbeddingConfig::Bedrock(remote) => remote.client.endpoint_url.as_deref(),
+        }
+    }
+
+    /// The input type Bedrock's Cohere protocol asks for, spelled as
+    /// configured (`search_document`): it prefixes task-specific tokens to
+    /// every text, so it selects the vector space and belongs to the model
+    /// identity. `None` for Titan and every other selection.
+    pub fn cohere_input_type(&self) -> Option<&'static str> {
+        match self {
+            RemoteEmbeddingConfig::Bedrock(remote) => match &remote.client.embedding_protocol {
+                EmbeddingProtocol::Cohere { input_type } => Some(match input_type {
+                    CohereInputType::SearchDocument => "search_document",
+                    CohereInputType::SearchQuery => "search_query",
+                    CohereInputType::Classification => "classification",
+                    CohereInputType::Clustering => "clustering",
+                }),
+                EmbeddingProtocol::Titan => None,
+            },
+            _ => None,
         }
     }
 

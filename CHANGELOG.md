@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(index)* passages carry a byte range into their source file and the chunker has a version string, groundwork for the store's index segments; chunking and embedded text are unchanged
+
+### Fixed
+
+- *(index)* the recorded model identity now covers the pinned weights revision, the remote endpoint (hashed, credentials excluded), a Bedrock Cohere `input_type` and `document_prefix`, so changing any of them rebuilds the index instead of mixing old and new vectors; every index built with a preset, a remote endpoint or a `document_prefix` rebuilds once, while a Bedrock selection on the SDK's default endpoint and a custom entry without a prefix keep their identity and their vectors
+
 ## [0.9.3](https://github.com/craft-build/argosy/compare/v0.9.2...v0.9.3) - 2026-12-08
 
 ### Fixed

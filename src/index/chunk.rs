@@ -4,7 +4,10 @@
 //!
 //! Chunks are line-exact: `start_line`/`end_line` are 1-based lines of the
 //! concept body (frontmatter excluded), the numbering `read` accepts. A `#`
-//! inside a fenced code block is never a heading.
+//! inside a fenced code block is never a heading. They are byte-exact too:
+//! `start_byte`/`end_byte` bound the same lines in the source text, frontmatter
+//! included, so a store can read a passage back out of the file instead of
+//! keeping a second copy of its text.
 
 use crate::concept::Concept;
 
@@ -14,11 +17,24 @@ use super::is_invisible_format;
 /// leaves headroom under the embedder's 256-token truncation.
 pub const DEFAULT_MAX_TOKENS: usize = 220;
 
+/// The chunking algorithm's version, for an index spec's `chunker` field:
+/// bump it whenever a change moves where passages split or what they embed.
+pub const CHUNKER_VERSION: &str = "heading@1";
+
 /// Chunking configuration (user setting `index.chunk_max_tokens`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkConfig {
     /// Maximum estimated tokens per chunk, prefix included.
     pub max_tokens: usize,
+}
+
+impl ChunkConfig {
+    /// The chunker's identity under this config: its version and the one
+    /// setting that shapes its output. A different budget is a different
+    /// chunker as far as an index is concerned.
+    pub fn identity(&self) -> String {
+        format!("{CHUNKER_VERSION}:max_tokens={}", self.max_tokens)
+    }
 }
 
 impl Default for ChunkConfig {
@@ -43,9 +59,28 @@ pub struct Chunk {
     pub start_line: u32,
     /// 1-based last body line covered.
     pub end_line: u32,
+    /// Byte offset of `start_line`'s first byte in the text the concept was
+    /// parsed from, frontmatter included; 0 for a concept built from parts.
+    pub start_byte: u64,
+    /// The byte after `end_line`'s last one: line terminators are not part of
+    /// the passage. Empty for an empty body.
+    pub end_byte: u64,
     /// Invisible format characters stripped from [`Chunk::text`]; the
     /// on-disk bytes are untouched.
     pub invisible: usize,
+}
+
+impl Chunk {
+    /// The passage as written in `source`, the text the chunk's concept was
+    /// parsed from: line endings as they are on disk, where a ranged `read`
+    /// returns the same lines joined with `\n`.
+    ///
+    /// # Panics
+    ///
+    /// If `source` is not the text the concept was parsed from.
+    pub fn source_text<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.start_byte as usize..self.end_byte as usize]
+    }
 }
 
 /// Splits a concept into embeddable chunks; `fallback_title` names the
@@ -58,6 +93,7 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
         .map(str::trim)
         .filter(|d| !d.is_empty());
     let body_lines: Vec<&str> = body.lines().collect();
+    let starts = line_starts(body, concept.body_offset());
     // Trailing blank lines claim no range: a ranged `read` would return air.
     let last_content_line = body_lines
         .iter()
@@ -65,6 +101,29 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
         .map(|index| index + 1)
         .unwrap_or(1) as u32;
     let prefix = prefix_text(&title, description, "");
+    // Where a line range sits in the source: from its first line's first byte
+    // to the byte after its last line's last, line terminators excluded. An
+    // empty body has no lines: an empty range where it starts.
+    let locate = |start_line: u32, end_line: u32| {
+        let first = starts.get(start_line as usize - 1).copied();
+        let after = starts
+            .get(end_line as usize - 1)
+            .zip(body_lines.get(end_line as usize - 1))
+            .map(|(&start, line)| start + line.len());
+        let (start_byte, end_byte) = match (first, after) {
+            (Some(start), Some(end)) => (start as u64, end as u64),
+            _ => {
+                let at = concept.body_offset() as u64;
+                (at, at)
+            }
+        };
+        Location {
+            start_line,
+            end_line,
+            start_byte,
+            end_byte,
+        }
+    };
 
     if estimate_tokens(&prefix) + estimate_tokens(body) + 4 <= config.max_tokens {
         return vec![finish_chunk(
@@ -73,8 +132,7 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
             description,
             "",
             body.trim_end(),
-            1,
-            last_content_line,
+            locate(1, last_content_line),
         )];
     }
 
@@ -89,8 +147,7 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
                 description,
                 &section.heading_path,
                 &slice,
-                section.start as u32 + 1,
-                section.end as u32 + 1,
+                locate(section.start as u32 + 1, section.end as u32 + 1),
             ));
             continue;
         }
@@ -105,8 +162,7 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
                 description,
                 &section.heading_path,
                 &join_lines(&body_lines, start, end),
-                start as u32 + 1,
-                end as u32 + 1,
+                locate(start as u32 + 1, end as u32 + 1),
             ));
         }
     }
@@ -117,11 +173,33 @@ pub fn chunk_concept(concept: &Concept, fallback_title: &str, config: ChunkConfi
             description,
             "",
             body.trim_end(),
-            1,
-            last_content_line,
+            locate(1, last_content_line),
         ));
     }
     chunks
+}
+
+/// A passage's place in its concept: the lines a ranged `read` accepts and
+/// the bytes a store slices out of the file.
+#[derive(Debug, Clone, Copy)]
+struct Location {
+    start_line: u32,
+    end_line: u32,
+    start_byte: u64,
+    end_byte: u64,
+}
+
+/// Byte offset of each body line's first byte, `body_offset` being where the
+/// body starts in the source text. One entry per `body.lines()` item, in the
+/// same order.
+fn line_starts(body: &str, body_offset: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut at = body_offset;
+    for piece in body.split_inclusive('\n') {
+        starts.push(at);
+        at += piece.len();
+    }
+    starts
 }
 
 /// Approximate token count: whitespace words × 4/3, roughly the English
@@ -201,8 +279,7 @@ fn finish_chunk(
     description: Option<&str>,
     breadcrumb: &str,
     slice: &str,
-    start_line: u32,
-    end_line: u32,
+    at: Location,
 ) -> Chunk {
     let raw = format!(
         "{}\n\n{}",
@@ -214,8 +291,10 @@ fn finish_chunk(
         ordinal,
         text,
         heading_path: breadcrumb.to_string(),
-        start_line,
-        end_line,
+        start_line: at.start_line,
+        end_line: at.end_line,
+        start_byte: at.start_byte,
+        end_byte: at.end_byte,
         invisible,
     }
 }

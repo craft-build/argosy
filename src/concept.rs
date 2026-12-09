@@ -29,10 +29,22 @@ fn yaml_depth(value: &Value) -> usize {
 /// One markdown-plus-frontmatter document.
 ///
 /// Frontmatter stays an ordered [`Mapping`] so unknown keys survive round-trips.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Concept {
     frontmatter: Mapping,
     body: String,
+    /// Where `body` starts in the text this concept was parsed from; 0 for one
+    /// built from parts. Provenance, not content: see [`PartialEq`].
+    body_offset: usize,
+}
+
+/// Two concepts are equal when their frontmatter and body are, whatever text
+/// each was parsed from: a concept re-read from its own serialization equals
+/// the original even when YAML normalization moved the body.
+impl PartialEq for Concept {
+    fn eq(&self, other: &Self) -> bool {
+        self.frontmatter == other.frontmatter && self.body == other.body
+    }
 }
 
 impl Concept {
@@ -49,7 +61,11 @@ impl Concept {
                 )
             }
         );
-        Ok(Self { frontmatter, body })
+        Ok(Self {
+            frontmatter,
+            body,
+            body_offset: 0,
+        })
     }
 
     /// The raw frontmatter mapping, preserving unknown keys in order.
@@ -60,6 +76,13 @@ impl Concept {
     /// The markdown body, verbatim.
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    /// Byte offset of [`Concept::body`] in the text this concept was parsed
+    /// from (BOM and frontmatter ahead of it included); 0 for a concept built
+    /// from [`Concept::new`], whose body is the whole text.
+    pub fn body_offset(&self) -> usize {
+        self.body_offset
     }
 
     /// Parses a concept from a string: a leading `---` line opens the frontmatter
@@ -94,15 +117,12 @@ impl Concept {
         Self::parse(text, Some(path.to_path_buf()))
     }
 
-    fn parse(input: &str, path: Option<PathBuf>) -> Result<Self> {
+    fn parse(source: &str, path: Option<PathBuf>) -> Result<Self> {
         // Tolerate a UTF-8 BOM (Windows editors), which would otherwise hide the frontmatter.
-        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let input = source.strip_prefix('\u{feff}').unwrap_or(source);
         let first_line = input.lines().next().unwrap_or("");
         if first_line.trim_end_matches(['\r', '\n']) != "---" {
-            return Ok(Self {
-                frontmatter: Mapping::new(),
-                body: input.to_string(),
-            });
+            return Self::at_offset(Mapping::new(), input.to_string(), source);
         }
 
         let fm_start = input.find('\n').map(|i| i + 1).unwrap_or(input.len());
@@ -130,12 +150,21 @@ impl Concept {
                     }
                 };
                 // Route through `new` for the depth guard that keeps `to_string` infallible.
-                return Self::new(frontmatter, body);
+                return Self::at_offset(frontmatter, body, source);
             }
             offset += line.len();
         }
 
         MissingFrontmatterSnafu { path }.fail()
+    }
+
+    /// [`Concept::new`] with the body's offset into the `source` it was cut
+    /// from: the body is always a tail of the source, so the offset is the
+    /// difference of their lengths, BOM and line endings included.
+    fn at_offset(frontmatter: Mapping, body: String, source: &str) -> Result<Self> {
+        let mut concept = Self::new(frontmatter, body)?;
+        concept.body_offset = source.len() - concept.body.len();
+        Ok(concept)
     }
 
     /// Serializes back to the markdown-plus-frontmatter form.
@@ -565,6 +594,35 @@ mod tests {
         assert_eq!(concept.concept_type(), Some("Decision"));
         assert_eq!(concept.body(), "body\n");
         assert!(concept.is_okf_conformant());
+    }
+
+    #[test]
+    fn body_offset_addresses_the_body_in_the_source() {
+        for source in [
+            "\u{feff}---\r\ntype: Decision\r\n---\r\n# Bodé 🦀\r\ntext\r\n",
+            "---\ntype: Decision\n---\nbody\n",
+            "# No frontmatter.\n",
+            "\u{feff}# No frontmatter, behind a BOM.\n",
+            "",
+        ] {
+            let concept = Concept::from_str(source).unwrap();
+            assert_eq!(
+                &source[concept.body_offset()..],
+                concept.body(),
+                "the offset addresses the body in {source:?}"
+            );
+        }
+        // Built from parts, the body is the whole text.
+        let built = Concept::new(Mapping::new(), "body".to_string()).unwrap();
+        assert_eq!(built.body_offset(), 0);
+        // The offset is provenance, not content: the same concept built from
+        // parts (offset 0) equals the parsed one.
+        let parsed = Concept::from_str("---\ntype: X\n---\nb\n").unwrap();
+        assert_eq!(parsed.body_offset(), 16);
+        let from_parts =
+            Concept::new(parsed.frontmatter().clone(), parsed.body().to_string()).unwrap();
+        assert_eq!(from_parts.body_offset(), 0);
+        assert_eq!(from_parts, parsed);
     }
 
     #[test]

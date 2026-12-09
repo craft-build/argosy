@@ -305,6 +305,65 @@ fn every_index_setting_changes_the_spec_id() {
 }
 
 #[test]
+fn model_identity_renders_one_string_that_covers_every_field() {
+    let plain = ModelIdentity::simple("m");
+    assert_eq!(
+        plain.model_id(),
+        "m",
+        "nothing to tell apart: the model id alone"
+    );
+    assert_eq!(
+        ModelIdentity {
+            document_prefix: String::new(),
+            ..plain.clone()
+        }
+        .model_id(),
+        "m",
+        "an empty field is no field"
+    );
+
+    let full = ModelIdentity {
+        revision: "revision-1".into(),
+        endpoint_hash: "endpoint-9".into(),
+        document_prefix: "prefix-7".into(),
+        ..plain.clone()
+    };
+    let id = full.model_id();
+    let (model, digest) = id.split_once('+').expect("the extras render as a digest");
+    assert_eq!(model, "m");
+    assert_eq!(digest.len(), 16);
+    assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    for input in ["revision-1", "endpoint-9", "prefix-7"] {
+        assert!(!id.contains(input), "{input} leaked into {id}");
+    }
+    assert_eq!(full.clone().model_id(), id, "stable");
+
+    let others = [
+        ModelIdentity {
+            revision: "revision-2".into(),
+            ..full.clone()
+        },
+        ModelIdentity {
+            endpoint_hash: "endpoint-8".into(),
+            ..full.clone()
+        },
+        ModelIdentity {
+            document_prefix: "prefix-6".into(),
+            ..full.clone()
+        },
+        plain.clone(),
+    ];
+    for other in &others {
+        assert_ne!(other.model_id(), id, "{other:?}");
+    }
+    let mut ids: Vec<String> = others.iter().map(ModelIdentity::model_id).collect();
+    ids.push(id);
+    for (index, id) in ids.iter().enumerate() {
+        assert!(!ids[..index].contains(id), "{id} collides");
+    }
+}
+
+#[test]
 fn a_lexical_only_segment_holds_passages_and_no_vectors() {
     let scratch = Scratch::new();
     let store = scratch.store();

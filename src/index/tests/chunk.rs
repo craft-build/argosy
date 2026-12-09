@@ -2,7 +2,7 @@
 //! short-concept fast path.
 
 use super::*;
-use crate::index::chunk::{ChunkConfig, chunk_concept, estimate_tokens};
+use crate::index::chunk::{CHUNKER_VERSION, Chunk, ChunkConfig, chunk_concept, estimate_tokens};
 
 fn concept(body: &str, description: Option<&str>) -> Concept {
     let frontmatter = match description {
@@ -191,4 +191,154 @@ fn every_non_blank_body_line_is_covered_exactly_once() {
             "not a heading-only passage: {chunk:?}"
         );
     }
+}
+
+// --- byte ranges ---
+
+/// What a ranged `read` returns for a chunk: its body lines joined with `\n`.
+fn line_slice(concept: &Concept, chunk: &Chunk) -> String {
+    let lines: Vec<&str> = concept.body().lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    lines[chunk.start_line as usize - 1..chunk.end_line as usize].join("\n")
+}
+
+/// Every chunk's byte range slices out the same text as its line range (what
+/// a ranged `read` returns, line endings joined with `\n`), and the ranges
+/// walk the source in order without overlapping.
+fn assert_byte_exact(source: &str, concept: &Concept, chunks: &[Chunk]) {
+    assert!(!chunks.is_empty());
+    assert!(source.is_char_boundary(concept.body_offset()));
+    let mut previous_end = concept.body_offset() as u64;
+    for chunk in chunks {
+        assert!(chunk.start_byte >= previous_end, "overlaps: {chunk:?}");
+        assert!(chunk.end_byte >= chunk.start_byte, "{chunk:?}");
+        assert!(chunk.end_byte as usize <= source.len(), "{chunk:?}");
+        assert_eq!(
+            chunk.source_text(source).replace("\r\n", "\n"),
+            line_slice(concept, chunk),
+            "byte range and line range disagree: {chunk:?}"
+        );
+        previous_end = chunk.end_byte;
+    }
+}
+
+/// A body long enough to chunk under a small budget, with multi-byte
+/// characters, combining marks, a non-breaking space and a fenced `#`.
+fn mixed_body(sep: &str) -> String {
+    let para = "配置 retrieval — naïve café, 日本語のテキスト, emoji 🦀🦀 and again and again ";
+    format!(
+        "# 架構 — Architecture{s}{s}\
+         Intro with a combining e\u{301} and a non-breaking space\u{a0}here.{s}{s}\
+         ## Setup{s}{s}```sh{s}# not a heading{s}```{s}{s}{}{s}{s}\
+         ### Retries{s}{s}{}{s}{s}\
+         ## Storage{s}{s}{}{s}",
+        para.repeat(3).trim(),
+        para.repeat(4).trim(),
+        para.repeat(3).trim(),
+        s = sep
+    )
+}
+
+#[test]
+fn byte_ranges_slice_to_the_same_text_as_line_ranges() {
+    let frontmatter = "---\ntype: Note\ndescription: Déploiement 🚀 — 運用\ntags: [café]\n---\n";
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let lf = format!("{frontmatter}{}", mixed_body("\n"));
+    let cases: Vec<(&str, String)> = vec![
+        ("lf", lf.clone()),
+        ("crlf", crlf(&lf)),
+        ("bom", format!("\u{feff}{lf}")),
+        ("bom + crlf", format!("\u{feff}{}", crlf(&lf))),
+        ("no frontmatter", mixed_body("\n")),
+        ("trailing blank lines", format!("{lf}\n\n\n")),
+    ];
+    for (name, source) in &cases {
+        let concept: Concept = source.parse().unwrap();
+        for max_tokens in [48, 60, 220, 256] {
+            let chunks = chunk_concept(&concept, "mixed", ChunkConfig { max_tokens });
+            if max_tokens <= 60 {
+                assert!(chunks.len() >= 3, "{name} at {max_tokens}: {chunks:#?}");
+            }
+            assert_byte_exact(source, &concept, &chunks);
+        }
+    }
+}
+
+#[test]
+fn an_empty_body_chunks_to_an_empty_range() {
+    for source in ["---\ntype: Note\n---\n", "---\ntype: Note\n---\n\n\n", ""] {
+        let concept: Concept = source.parse().unwrap();
+        let chunks = chunk_concept(&concept, "empty", ChunkConfig::default());
+        assert_eq!(chunks.len(), 1, "{source:?}");
+        assert_eq!(chunks[0].source_text(source), "");
+        assert_eq!(chunks[0].start_byte as usize, concept.body_offset());
+        assert_byte_exact(source, &concept, &chunks);
+    }
+}
+
+fn collect_markdown(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "md") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn byte_ranges_hold_over_the_eval_corpus_and_every_fixture() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect_markdown(&root.join("evals/corpus"), &mut files);
+    collect_markdown(&root.join("tests/fixtures"), &mut files);
+    files.sort();
+    assert!(
+        files.len() > 50,
+        "the sweep must see both trees: {}",
+        files.len()
+    );
+
+    let (mut parsed, mut passages) = (0, 0);
+    for path in &files {
+        let bytes = fs::read(path).unwrap();
+        let source = std::str::from_utf8(&bytes).unwrap();
+        // The malformed fixtures are there to fail; they have no passages.
+        let Ok(concept) = Concept::from_str(source) else {
+            continue;
+        };
+        parsed += 1;
+        for max_tokens in [60, 220, 256] {
+            let chunks = chunk_concept(&concept, "fixture", ChunkConfig { max_tokens });
+            assert_byte_exact(source, &concept, &chunks);
+            passages += chunks.len();
+        }
+    }
+    assert!(parsed > 50, "fixtures parsed: {parsed}");
+    assert!(passages > 150, "passages checked: {passages}");
+}
+
+// --- chunker identity ---
+
+#[test]
+fn chunker_identity_carries_its_version_and_budget() {
+    let default = ChunkConfig::default();
+    assert_eq!(
+        default.identity(),
+        format!("{CHUNKER_VERSION}:max_tokens={}", default.max_tokens)
+    );
+    assert_eq!(
+        default.identity(),
+        ChunkConfig { max_tokens: 220 }.identity()
+    );
+    assert_ne!(
+        default.identity(),
+        ChunkConfig { max_tokens: 221 }.identity()
+    );
 }

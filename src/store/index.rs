@@ -43,6 +43,24 @@ impl ModelIdentity {
             document_prefix: String::new(),
         }
     }
+
+    /// The identity as one string, the form the index records and `index
+    /// status` prints: the model id alone when nothing else tells its
+    /// vectors apart, else the model id, `+`, and 16 hex of the remaining
+    /// fields, length-delimited. Two identities render differently iff they
+    /// differ.
+    pub fn model_id(&self) -> String {
+        let extras = [&self.revision, &self.endpoint_hash, &self.document_prefix];
+        if extras.iter().all(|extra| extra.is_empty()) {
+            return self.model.clone();
+        }
+        let mut buffer = Vec::new();
+        for extra in extras {
+            buffer.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+            buffer.extend_from_slice(extra.as_bytes());
+        }
+        format!("{}+{}", self.model, &crate::hash::sha256_hex(&buffer)[..16])
+    }
 }
 
 /// Whether a segment holds vectors, or only the passages a lexical search

@@ -24,9 +24,12 @@ pub mod sqlite;
 /// Produces embedding vectors for texts.
 pub trait EmbeddingProvider {
     /// The model's stable identity, e.g.
-    /// `"animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.9"`.
+    /// `"animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.10+3f9a…"`,
+    /// rendered by [`crate::store::ModelIdentity::model_id`].
     ///
-    /// Must change with the weights: vectors from different models are not
+    /// Must change with everything in the configuration that changes a
+    /// document vector — the weights, the endpoint, the document prefix —
+    /// and with nothing else: vectors from different models are not
     /// comparable.
     fn model_id(&self) -> &str;
 
