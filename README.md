@@ -441,11 +441,18 @@ index {
 }
 ```
 
-Every backend records a model identity in the index (`animist/<repo>@animist-0.9`
+Every backend records a model identity in the index (`animist/<repo>@animist-0.10`
 for presets, `animist-tract/<entry>@<hash>` for custom entries,
-`animist/<provider>/<model>:<dimensions>` for remote). Switching backend or
-model is an ordinary identity mismatch: `index status` reports it and the
-next `index build` performs one full rebuild. Integer fields argosy owns
+`animist/<provider>/<model>:<dimensions>` for remote, ending in
+`:cohere-<input_type>` for Bedrock Cohere, whose input type selects the vector
+space). Where more than the name tells the vectors apart — a preset's pinned
+weights revision, a remote model's endpoint (hashed; credentials are never part
+of it), or a `document_prefix` — the id ends in `+<hash>` of those, so each of
+them is an ordinary identity mismatch too: `index status` reports it and the
+next `index build` performs one full rebuild. Switching backend or model works
+the same way. A custom entry's `<hash>` follows its configured paths, not the
+files' contents: replacing a model file in place keeps the old vectors, so
+delete the index db and run `index build` again. Integer fields argosy owns
 (`dimensions`) take plain literals; fields typed by animist inside custom
 `tract.models` entries need BarkML's suffix (`256u32`).
 

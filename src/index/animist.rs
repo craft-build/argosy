@@ -10,10 +10,12 @@
 //! call runs on; remote requests fan out on it, a bounded number in flight
 //! per call.
 //!
-//! Every backend derives its model identity offline ([`ProviderSpec::model_id`]),
-//! so a serving process starts without touching the network; the index
-//! compares identities and rebuilds once when the backend changes.
+//! Every backend derives its model identity offline ([`ProviderSpec::identity`]:
+//! the model, its pinned weights revision, a hash of the endpoint, and the
+//! document prefix), so a serving process starts without touching the network;
+//! the index compares identities and rebuilds once when the backend changes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -34,6 +36,7 @@ use snafu::ResultExt;
 use crate::config::{Config, RemoteEmbeddingConfig};
 use crate::error::{EmbeddingSnafu, IndexSnafu, IoSnafu, Result};
 use crate::executor::{BoxFuture, ExecutorError};
+use crate::store::ModelIdentity;
 
 use super::EmbeddingProvider;
 
@@ -119,7 +122,7 @@ impl ModelSpec {
     }
 
     /// The exact weights revision downloaded from the repo.
-    fn revision(self) -> &'static str {
+    pub fn revision(self) -> &'static str {
         match self {
             ModelSpec::AllMinilmL6V2 => MODEL_REVISION,
             ModelSpec::BgeSmallEnV15 => BGE_SMALL_REVISION,
@@ -159,11 +162,23 @@ impl ModelSpec {
         }
     }
 
-    /// The stable identity recorded in (and compared against) index stores:
-    /// `animist/<repo>@animist-<ANIMIST_BACKEND_VERSION>`; same-version drift is
-    /// not detected.
+    /// The model id recorded in (and compared against) index stores:
+    /// `animist/<repo>@animist-<ANIMIST_BACKEND_VERSION>`. The weights
+    /// revision travels beside it in [`ModelSpec::identity`].
     pub fn model_id(self) -> String {
         format!("animist/{}@animist-{ANIMIST_BACKEND_VERSION}", self.repo())
+    }
+
+    /// Everything that changes a document vector under this preset: the
+    /// model id and the pinned weights revision. Presets embed passages bare,
+    /// so there is no prefix, and nothing is remote.
+    pub fn identity(self) -> ModelIdentity {
+        ModelIdentity {
+            model: self.model_id(),
+            revision: self.revision().to_string(),
+            endpoint_hash: String::new(),
+            document_prefix: String::new(),
+        }
     }
 
     /// Resolves a configuration name to a spec; unknown names are the caller's error.
@@ -262,14 +277,33 @@ impl RemoteSpec {
         self.remote.dimensions()
     }
 
-    /// `animist/<provider-name>/<model>:<dimensions>`.
+    /// `animist/<provider-name>/<model>:<dimensions>`, ending in
+    /// `:cohere-<input_type>` for Bedrock Cohere: the model id, the model
+    /// part of [`RemoteSpec::identity`].
     pub fn model_id(&self) -> String {
-        format!(
+        let model = format!(
             "animist/{}/{}:{}",
             self.remote.provider_name(),
             self.remote.model(),
             self.remote.dimensions()
-        )
+        );
+        match self.remote.cohere_input_type() {
+            Some(input_type) => format!("{model}:cohere-{input_type}"),
+            None => model,
+        }
+    }
+
+    /// Everything that changes a document vector under this selection: the
+    /// model id (which carries Bedrock Cohere's input type), a hash of the
+    /// endpoint, and the document prefix. Credentials are read at load and
+    /// take no part; neither does the query prefix.
+    pub fn identity(&self) -> ModelIdentity {
+        ModelIdentity {
+            model: self.model_id(),
+            revision: String::new(),
+            endpoint_hash: endpoint_hash(self.remote.endpoint()),
+            document_prefix: prefix_of(self.document_prefix.as_deref()),
+        }
     }
 
     /// Texts per request: Bedrock's Titan dialect embeds one text per
@@ -410,12 +444,22 @@ impl ProviderSpec {
         }))
     }
 
-    /// The stable identity recorded in (and compared against) index stores.
-    pub fn model_id(&self) -> String {
+    /// Everything that changes a document vector under this selection. The
+    /// store builds its index spec from it, and vectors are shared only
+    /// between segments whose identities are equal.
+    pub fn identity(&self) -> ModelIdentity {
         match self {
-            ProviderSpec::Tract(spec) => spec.model_id(),
-            ProviderSpec::Remote(spec) => spec.model_id(),
+            ProviderSpec::Tract(spec) => spec.identity(),
+            ProviderSpec::Remote(spec) => spec.identity(),
         }
+    }
+
+    /// The identity recorded in (and compared against) today's index stores,
+    /// rendered as one string by [`ModelIdentity::model_id`]: it changes with
+    /// the weights, the endpoint and the document prefix — each of those
+    /// rebuilds the index — and never with credentials or the query prefix.
+    pub fn model_id(&self) -> String {
+        self.identity().model_id()
     }
 
     /// The vector width every `embed` call produces; `0` for custom tract
@@ -447,12 +491,31 @@ impl ProviderSpec {
 }
 
 impl TractSpec {
-    /// The identity recorded for this entry.
+    /// The model id recorded for this entry: a preset's, or the custom
+    /// entry's digest of its artifact paths and readout policy.
     pub fn model_id(&self) -> String {
         match &self.entry {
             TractEntry::Registry(spec) => spec.model_id(),
             TractEntry::Custom { id, config, .. } => custom_model_id(id, config),
         }
+    }
+
+    /// Everything that changes a document vector under this entry, as
+    /// configured: the model id, a preset's weights revision, and the
+    /// document prefix `embed` prepends. The query prefix and the runtime
+    /// take no part. A custom entry is identified by its configured artifact
+    /// paths, never by the files' contents: a model file replaced in place
+    /// keeps the identity and the old vectors, so that change needs the index
+    /// rebuilt by hand (delete the index db, then `index build`).
+    pub fn identity(&self) -> ModelIdentity {
+        let mut identity = match &self.entry {
+            TractEntry::Registry(spec) => spec.identity(),
+            TractEntry::Custom { id, config, .. } => {
+                ModelIdentity::simple(custom_model_id(id, config))
+            }
+        };
+        identity.document_prefix = prefix_of(self.document_prefix.as_deref());
+        identity
     }
 }
 
@@ -468,13 +531,50 @@ fn listing<'a>(keys: impl Iterator<Item = &'a String>) -> String {
 }
 
 /// `animist-tract/<entry-id>@<16 hex of sha256(serde_json(config))>`: the
-/// identity follows the artifacts and readout policy, so identical entries
-/// keep one index wherever they live.
+/// identity follows the configured artifact paths and readout policy, never
+/// the files' contents, so identical entries keep one index wherever they
+/// live, and a file replaced in place keeps the old vectors.
 fn custom_model_id(id: &str, config: &TractModelConfig) -> String {
     let canonical =
         serde_json::to_vec(config).unwrap_or_else(|_| format!("{config:?}").into_bytes());
     let digest = crate::hash::sha256_hex(&canonical);
     format!("animist-tract/{id}@{}", &digest[..16])
+}
+
+/// The document prefix as an identity holds it: empty for `None` and for
+/// `Some("")`, which `embed_with` treats the same way; any other prefix,
+/// whitespace included, is kept verbatim because it changes the vectors.
+fn prefix_of(prefix: Option<&str>) -> String {
+    prefix.unwrap_or_default().to_string()
+}
+
+/// 16 hex of an endpoint, with any `user:password@` removed first so a
+/// credential in the URL neither moves the identity nor can be recovered
+/// from it; empty when there is no endpoint. Everything else is hashed as
+/// configured.
+fn endpoint_hash(endpoint: Option<&str>) -> String {
+    let Some(endpoint) = endpoint.filter(|endpoint| !endpoint.is_empty()) else {
+        return String::new();
+    };
+    crate::hash::sha256_hex(strip_userinfo(endpoint).as_bytes())[..16].to_string()
+}
+
+/// `endpoint` without the `user:password@` ahead of its host, when it has
+/// one. The authority is what follows the scheme, if any, up to the first
+/// `/`, `?` or `#`: an `@` past it stays, and a spelling without a scheme
+/// loses its userinfo too.
+fn strip_userinfo(endpoint: &str) -> Cow<'_, str> {
+    let after_scheme = endpoint.find("://").map_or(0, |at| at + 3);
+    let rest = &endpoint[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) if at > 0 => Cow::Owned(format!(
+            "{}{}",
+            &endpoint[..after_scheme],
+            &endpoint[after_scheme + at + 1..]
+        )),
+        _ => Cow::Borrowed(endpoint),
+    }
 }
 
 /// Maps any embedding-backend failure into the crate error.
@@ -682,7 +782,7 @@ impl AnimistProvider {
         Ok(Self {
             backend: AnimistBackend::new(Tract::new(config)),
             model,
-            model_id: tract.model_id(),
+            model_id: tract.identity().model_id(),
             dimensions,
             learned_dimensions: AtomicUsize::new(0),
             local: true,
@@ -700,7 +800,7 @@ impl AnimistProvider {
         Ok(Self {
             backend,
             model: remote.model.clone(),
-            model_id: remote.model_id(),
+            model_id: remote.identity().model_id(),
             dimensions: remote.dimensions(),
             learned_dimensions: AtomicUsize::new(0),
             local: false,
@@ -1022,6 +1122,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use animist::provider::bedrock::CohereInputType;
     use animist::provider::ollama::OllamaConfig;
     use serde_json::{Value, json};
 
@@ -1108,11 +1209,11 @@ mod tests {
     #[test]
     fn model_identity_is_offline_derivable_and_stable() {
         let default = ProviderSpec::from_config(&Config::default(), None).unwrap();
-        assert_eq!(default.model_id(), ModelSpec::default().model_id());
         assert_eq!(
-            default.model_id(),
+            model_part(&default.model_id()),
             "animist/sentence-transformers/all-MiniLM-L6-v2@animist-0.10"
         );
+        assert_eq!(default.identity(), ModelSpec::default().identity());
         assert_eq!(default.dimensions(), 384);
         assert_eq!(default.backend(), "tract");
         assert!(default.loads_model(), "the default preset downloads ~90 MB");
@@ -1122,6 +1223,42 @@ mod tests {
                 .model_id(),
             default.model_id(),
             "the lazy provider reports the identity before anything loads"
+        );
+    }
+
+    /// The model id without the `+<16 hex>` digest of its other identity
+    /// fields, checking that the digest has that shape.
+    fn model_part(id: &str) -> &str {
+        let (model, digest) = id
+            .split_once('+')
+            .expect("the identity carries its extras digest");
+        assert_eq!(digest.len(), 16, "{id}");
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        model
+    }
+
+    #[test]
+    fn registry_identity_carries_the_pinned_weights_revision() {
+        for spec in ModelSpec::ALL {
+            let identity = spec.identity();
+            assert_eq!(identity.model, spec.model_id());
+            assert_eq!(identity.revision, spec.revision());
+            assert_eq!(identity.endpoint_hash, "");
+            assert_eq!(identity.document_prefix, "");
+        }
+        // A re-pin of the same repo is a different model as far as vectors
+        // go: the revision moves the rendered id with it.
+        let pinned = ModelSpec::default().identity();
+        let repinned = ModelIdentity {
+            revision: format!("{}0", MODEL_REVISION),
+            ..pinned.clone()
+        };
+        assert_ne!(repinned.model_id(), pinned.model_id());
+        assert_eq!(model_part(&repinned.model_id()), pinned.model);
+        assert_eq!(
+            ModelIdentity::simple(pinned.model.clone()).model_id(),
+            pinned.model,
+            "without a revision the model id renders alone"
         );
     }
 
@@ -1156,7 +1293,7 @@ mod tests {
         let mut config = Config::default();
         config.index.model = Some("bge-small-en-v1.5".into());
         let spec = ProviderSpec::from_config(&config, None).unwrap();
-        assert_eq!(spec.model_id(), bge.model_id());
+        assert_eq!(spec.identity(), bge.identity());
         assert_eq!(spec.dimensions(), 384);
     }
 
@@ -1210,11 +1347,14 @@ mod tests {
         let ProviderSpec::Tract(spec) = ProviderSpec::from_config(&config, None).unwrap() else {
             panic!("a custom entry selects the tract backend");
         };
+        let identity = spec.identity();
         assert_eq!(
-            spec.model_id(),
-            id,
+            identity.model, id,
             "the identity ignores the machine-specific dir"
         );
+        assert_eq!(identity.document_prefix, "d: ");
+        assert_eq!(identity.revision, "", "a custom entry pins no revision");
+        assert_eq!(model_part(&spec.identity().model_id()), id);
         assert_eq!(spec.runtime, TractRuntime::Cpu);
         assert_eq!(spec.query_prefix.as_deref(), Some("q: "));
         assert_eq!(spec.document_prefix.as_deref(), Some("d: "));
@@ -1452,13 +1592,13 @@ mod tests {
         config.index.embedding.document_prefix = Some("d: ".into());
         config.validate().unwrap();
         let spec = ProviderSpec::from_config(&config, None).unwrap();
-        assert_eq!(spec.model_id(), "animist/ollama/tiny:2");
+        assert_eq!(model_part(&spec.model_id()), "animist/ollama/tiny:2");
         assert_eq!(spec.dimensions(), 2);
         assert_eq!(spec.backend(), "ollama");
         assert!(!spec.loads_model());
 
         let provider = AnimistProvider::load(&spec).unwrap();
-        assert_eq!(provider.model_id(), "animist/ollama/tiny:2");
+        assert_eq!(provider.model_id(), spec.model_id());
         assert_eq!(provider.dimensions(), 2);
         let vectors = provider
             .embed(&["one".to_string(), "two".to_string(), "three".to_string()])
@@ -1719,11 +1859,253 @@ mod tests {
         assert_eq!(spec.dimensions(), 1024);
         assert_eq!(spec.backend(), "amazon-bedrock");
         assert!(!spec.loads_model());
+        assert_eq!(
+            spec.identity().endpoint_hash,
+            "",
+            "the SDK's default endpoint is none"
+        );
         let lazy = LazyAnimistProvider::from_config(&config, None).unwrap();
         assert_eq!(
             lazy.model_id(),
             "animist/amazon-bedrock/amazon.titan-embed-text-v2:0:1024"
         );
+    }
+
+    /// A spec over one remote selection, validated, the way the CLI builds it.
+    fn remote_spec(remote: RemoteEmbeddingConfig) -> ProviderSpec {
+        let mut config = Config::default();
+        config.index.embedding.remote = Some(remote);
+        config.validate().unwrap();
+        ProviderSpec::from_config(&config, None).unwrap()
+    }
+
+    fn llama_cpp(url: &str, api_key: Option<&str>, api_key_env: Option<&str>) -> ProviderSpec {
+        use animist::provider::llama_cpp::LlamaCppConfig;
+        remote_spec(RemoteEmbeddingConfig::LlamaCpp(RemoteProviderConfig {
+            model: "tiny".into(),
+            dimensions: 2,
+            client: LlamaCppConfig {
+                base_url: url.to_string(),
+                api_key: api_key.map(str::to_string),
+                api_key_env: api_key_env.map(str::to_string),
+                catalog: None,
+            },
+            concurrency: DEFAULT_REMOTE_CONCURRENCY,
+        }))
+    }
+
+    fn bedrock(endpoint_url: Option<&str>, profile: Option<&str>) -> ProviderSpec {
+        remote_spec(RemoteEmbeddingConfig::Bedrock(RemoteProviderConfig {
+            model: "amazon.titan-embed-text-v2:0".into(),
+            dimensions: 1024,
+            client: animist::provider::bedrock::BedrockConfig {
+                endpoint_url: endpoint_url.map(str::to_string),
+                profile: profile.map(str::to_string),
+                ..Default::default()
+            },
+            concurrency: DEFAULT_REMOTE_CONCURRENCY,
+        }))
+    }
+
+    #[test]
+    fn remote_identity_hashes_the_endpoint_and_leaves_credentials_out() {
+        let here = remote_spec(ollama_config("http://127.0.0.1:11434/v1".into(), 2));
+        let there = remote_spec(ollama_config("http://127.0.0.1:11435/v1".into(), 2));
+        assert_ne!(
+            here.model_id(),
+            there.model_id(),
+            "another endpoint is another model"
+        );
+        assert_ne!(
+            here.identity().endpoint_hash,
+            there.identity().endpoint_hash
+        );
+        assert_eq!(model_part(&here.model_id()), "animist/ollama/tiny:2");
+        assert_eq!(here.identity().endpoint_hash.len(), 16);
+        assert_eq!(here.identity().revision, "");
+        assert!(
+            !here.model_id().contains("127.0.0.1"),
+            "the endpoint is hashed: {}",
+            here.model_id()
+        );
+
+        // Credentials take no part: an explicit key, a key env var, a password
+        // in the URL, or an AWS profile.
+        let bare = llama_cpp("http://127.0.0.1:11434/v1", None, None).identity();
+        assert_eq!(bare.endpoint_hash, here.identity().endpoint_hash);
+        assert_eq!(
+            llama_cpp("http://127.0.0.1:11434/v1", Some("sk-secret"), None).identity(),
+            bare
+        );
+        assert_eq!(
+            llama_cpp("http://127.0.0.1:11434/v1", None, Some("LLAMA_KEY")).identity(),
+            bare
+        );
+        let with_user = llama_cpp("http://alice:sk-secret@127.0.0.1:11434/v1", None, None);
+        assert_eq!(with_user.identity(), bare, "userinfo is not the endpoint");
+        assert!(!with_user.model_id().contains("sk-secret"));
+        assert_eq!(
+            llama_cpp("http://alice@127.0.0.1:11434/v1", None, None).identity(),
+            bare,
+            "a bare user is userinfo too"
+        );
+        assert_ne!(
+            llama_cpp("http://127.0.0.1:11434/v1/@scope", None, None).identity(),
+            bare,
+            "an `@` past the authority is part of the endpoint"
+        );
+        assert_ne!(
+            llama_cpp("http://127.0.0.1:11434/v2", None, None).identity(),
+            bare
+        );
+
+        let default = bedrock(None, None).identity();
+        assert_eq!(default.endpoint_hash, "");
+        assert_eq!(bedrock(None, Some("prod")).identity(), default);
+        assert_ne!(
+            bedrock(Some("http://127.0.0.1:8000"), None).identity(),
+            default
+        );
+
+        // No scheme, no exception: validation lets such an endpoint through,
+        // and the printed id must not carry a digest of the password.
+        let schemeless = llama_cpp("alice:hunter2@127.0.0.1:11434/v1", None, None);
+        assert_eq!(
+            schemeless.identity().endpoint_hash,
+            llama_cpp("127.0.0.1:11434/v1", None, None)
+                .identity()
+                .endpoint_hash,
+            "userinfo goes before the host with or without a scheme"
+        );
+    }
+
+    #[test]
+    fn strip_userinfo_keeps_the_authority_boundary_with_or_without_a_scheme() {
+        for (endpoint, stripped) in [
+            ("http://u:p@h:1/v?q#f", "http://h:1/v?q#f"),
+            ("u:p@h:1/v?q#f", "h:1/v?q#f"),
+            ("u@h", "h"),
+            ("http://h:1/v/u@scope", "http://h:1/v/u@scope"),
+            ("h:1/v/u@scope", "h:1/v/u@scope"),
+            ("http://u:p@h?q=u@scope", "http://h?q=u@scope"),
+            ("http://@h", "http://@h"),
+            ("http://h:1", "http://h:1"),
+            ("", ""),
+        ] {
+            assert_eq!(strip_userinfo(endpoint), stripped, "{endpoint}");
+        }
+    }
+
+    fn bedrock_cohere(input_type: CohereInputType) -> ProviderSpec {
+        remote_spec(RemoteEmbeddingConfig::Bedrock(RemoteProviderConfig {
+            model: "cohere.embed-english-v3".into(),
+            dimensions: 1024,
+            client: animist::provider::bedrock::BedrockConfig {
+                embedding_protocol: EmbeddingProtocol::Cohere { input_type },
+                ..Default::default()
+            },
+            concurrency: DEFAULT_REMOTE_CONCURRENCY,
+        }))
+    }
+
+    #[test]
+    fn bedrock_cohere_input_type_moves_the_identity() {
+        // Cohere embeds each input type in its own space and sends it on
+        // every request, so a change must read as a model change: otherwise
+        // `reconcile` keeps the old vectors and embeds new documents in the
+        // other space.
+        let documents = bedrock_cohere(CohereInputType::SearchDocument);
+        assert_eq!(
+            documents.model_id(),
+            "animist/amazon-bedrock/cohere.embed-english-v3:1024:cohere-search_document",
+            "spelled as configured"
+        );
+        assert_eq!(documents.identity().endpoint_hash, "");
+        assert_eq!(documents.backend(), "amazon-bedrock");
+        for other in [
+            CohereInputType::SearchQuery,
+            CohereInputType::Classification,
+            CohereInputType::Clustering,
+        ] {
+            let other = bedrock_cohere(other);
+            assert_ne!(other.model_id(), documents.model_id());
+        }
+        // Titan takes no input type: its id stays as it was.
+        assert_eq!(
+            bedrock(None, None).model_id(),
+            "animist/amazon-bedrock/amazon.titan-embed-text-v2:0:1024"
+        );
+    }
+
+    #[test]
+    fn document_prefix_moves_the_identity_and_the_query_prefix_does_not() {
+        // The bug this closes: `reconcile` compares model ids, so a prefix
+        // that changes vectors must change the id with them.
+        let remote = |query_prefix: Option<&str>, document_prefix: Option<&str>| {
+            let mut config = Config::default();
+            config.index.embedding.remote =
+                Some(ollama_config("http://127.0.0.1:11434/v1".into(), 2));
+            config.index.embedding.query_prefix = query_prefix.map(str::to_string);
+            config.index.embedding.document_prefix = document_prefix.map(str::to_string);
+            config.validate().unwrap();
+            ProviderSpec::from_config(&config, None).unwrap()
+        };
+        let bare = remote(None, None);
+        assert_eq!(model_part(&bare.model_id()), "animist/ollama/tiny:2");
+        assert_eq!(bare.identity().document_prefix, "");
+        let prefixed = remote(None, Some("search_document: "));
+        assert_ne!(prefixed.model_id(), bare.model_id());
+        assert_eq!(prefixed.identity().document_prefix, "search_document: ");
+        assert_ne!(
+            remote(None, Some("passage: ")).model_id(),
+            prefixed.model_id()
+        );
+        assert_eq!(
+            remote(Some("search_query: "), None).model_id(),
+            bare.model_id(),
+            "the query prefix changes no document vector"
+        );
+        assert_eq!(
+            LazyAnimistProvider::from_config(
+                &Config {
+                    index: crate::config::IndexConfig {
+                        embedding: crate::config::EmbeddingConfig {
+                            remote: Some(ollama_config("http://127.0.0.1:11434/v1".into(), 2)),
+                            document_prefix: Some("search_document: ".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None
+            )
+            .unwrap()
+            .model_id(),
+            prefixed.model_id(),
+            "the provider reports the same id as its spec"
+        );
+
+        // Custom entries take the document prefix too; presets never do.
+        let custom = |document_prefix: Option<&str>| {
+            let mut config = Config::default();
+            config
+                .index
+                .embedding
+                .tract
+                .models
+                .insert("mine".into(), custom_entry());
+            config.index.embedding.document_prefix = document_prefix.map(str::to_string);
+            config.index.model = Some("mine".into());
+            config.validate().unwrap();
+            ProviderSpec::from_config(&config, None).unwrap()
+        };
+        let bare = custom(None);
+        assert_eq!(bare.model_id(), custom_model_id("mine", &custom_entry()));
+        let prefixed = custom(Some("d: "));
+        assert_ne!(prefixed.model_id(), bare.model_id());
+        assert_eq!(prefixed.identity().document_prefix, "d: ");
+        assert_eq!(model_part(&prefixed.model_id()), bare.model_id());
     }
 
     #[test]
@@ -1743,9 +2125,9 @@ mod tests {
                 concurrency: DEFAULT_REMOTE_CONCURRENCY,
             }));
         let spec = ProviderSpec::from_config(&config, None).unwrap();
-        assert_eq!(spec.model_id(), "animist/synthetic/model:3");
+        assert_eq!(model_part(&spec.model_id()), "animist/synthetic/model:3");
         let lazy = LazyAnimistProvider::new(spec);
-        assert_eq!(lazy.model_id(), "animist/synthetic/model:3");
+        assert_eq!(model_part(lazy.model_id()), "animist/synthetic/model:3");
         let err = lazy.embed(&["one".to_string()]).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("ARGOSY_TEST_UNSET_SYNTHETIC_KEY"), "{msg}");
