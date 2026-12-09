@@ -110,6 +110,17 @@ fn files_in(dir: &Path, extension: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Moves a file's modification time `days` into the past.
+fn age(path: &Path, days: u64) {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(days * 86_400))
+        .unwrap();
+}
+
 #[test]
 fn a_second_project_embeds_nothing() {
     let scratch = Scratch::new();
@@ -122,13 +133,31 @@ fn a_second_project_embeds_nothing() {
     let one = store.snapshot("one").unwrap();
     let global = find(&one, Origin::Global);
     let first = store
-        .ensure_index("one", global, &spec("m"), whole_files, &[], fake_embed)
+        .ensure_index(
+            "one",
+            global,
+            &spec("m"),
+            8,
+            whole_files,
+            &[],
+            fake_embed,
+            |_| {},
+        )
         .unwrap();
 
     let two = store.snapshot("two").unwrap();
     let global = find(&two, Origin::Global);
     let second = store
-        .ensure_index("two", global, &spec("m"), whole_files, &[], no_embed)
+        .ensure_index(
+            "two",
+            global,
+            &spec("m"),
+            8,
+            whole_files,
+            &[],
+            no_embed,
+            |_| {},
+        )
         .unwrap();
     assert_eq!(first, second);
 
@@ -139,7 +168,16 @@ fn a_second_project_embeds_nothing() {
     let three = store.snapshot("three").unwrap();
     let import = find(&three, Origin::Project);
     store
-        .ensure_index("three", import, &spec("m"), whole_files, &[], no_embed)
+        .ensure_index(
+            "three",
+            import,
+            &spec("m"),
+            8,
+            whole_files,
+            &[],
+            no_embed,
+            |_| {},
+        )
         .unwrap();
     assert_eq!(files_in(&store.shared().join("packs"), "pack").len(), 1);
 }
@@ -156,9 +194,11 @@ fn an_update_embeds_only_changed_text() {
             "p",
             find(&before, Origin::Global),
             &spec("m"),
+            8,
             whole_files,
             &[],
             fake_embed,
+            |_| {},
         )
         .unwrap();
 
@@ -175,12 +215,14 @@ fn an_update_embeds_only_changed_text() {
             "p",
             find(&after, Origin::Global),
             &spec("m"),
+            8,
             whole_files,
             &[&old],
             |texts| {
                 assert_eq!(texts, ["after"], "unchanged or repeated text was embedded");
                 fake_embed(texts)
             },
+            |_| {},
         )
         .unwrap();
     assert_eq!(segment.vector(0), [4.0, 1.0]);
@@ -193,12 +235,14 @@ fn an_update_embeds_only_changed_text() {
             "p",
             find(&after, Origin::Global),
             &spec("n"),
+            8,
             whole_files,
             &[&old],
             |texts| {
                 embedded = texts.len();
                 fake_embed(texts)
             },
+            |_| {},
         )
         .unwrap();
     assert_eq!(embedded, 2);
@@ -273,7 +317,7 @@ fn a_lexical_only_segment_holds_passages_and_no_vectors() {
         ..spec("m")
     };
     let segment = store
-        .ensure_index("p", global, &lexical, whole_files, &[], no_embed)
+        .ensure_index("p", global, &lexical, 8, whole_files, &[], no_embed, |_| {})
         .unwrap();
     assert_eq!(segment.dimensions(), 0);
     assert!(segment.vector(0).is_empty());
@@ -287,10 +331,182 @@ fn a_lexical_only_segment_holds_passages_and_no_vectors() {
     // A vectors segment for the same model is a different file, built apart.
     assert!(store.load_index("p", global, &spec("m")).unwrap().is_none());
     let vectors = store
-        .ensure_index("p", global, &spec("m"), whole_files, &[&stored], fake_embed)
+        .ensure_index(
+            "p",
+            global,
+            &spec("m"),
+            8,
+            whole_files,
+            &[&stored],
+            fake_embed,
+            |_| {},
+        )
         .unwrap();
     assert_eq!(vectors.dimensions(), 2);
     assert!(store.load_index("p", global, &lexical).unwrap().is_some());
+}
+
+#[test]
+fn an_interrupted_build_resumes_without_embedding_twice() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let files: Vec<PackFile> = (0..10)
+        .map(|i| file(&format!("doc/{i}.md"), &format!("passage {i}")))
+        .collect();
+    store.install_global("g", pinned(""), files).unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let spec = spec("m");
+    let journal = store
+        .shared()
+        .join("index")
+        .join(IndexSegment::partial_name(global.pack.id(), &spec));
+
+    // The first build gets through two batches and dies on the third.
+    let mut embedded: Vec<String> = Vec::new();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.ensure_index(
+            "p",
+            global,
+            &spec,
+            2,
+            whole_files,
+            &[],
+            |texts| {
+                if embedded.len() == 4 {
+                    panic!("killed mid-build");
+                }
+                embedded.extend(texts.iter().map(|text| text.to_string()));
+                fake_embed(texts)
+            },
+            |_| {},
+        )
+    }));
+    assert!(died.is_err());
+    assert_eq!(embedded.len(), 4);
+    assert!(journal.exists(), "finished batches are kept");
+    let kept: Vec<Digest> = Journal::resume(&journal)
+        .unwrap()
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|(hash, _)| hash)
+        .collect();
+    assert_eq!(
+        kept,
+        (0..4)
+            .map(|i| Digest::of(format!("passage {i}").as_bytes()))
+            .collect::<Vec<_>>(),
+        "two batches of two, in passage order"
+    );
+    // A kill mid-append leaves a short record, which the next run drops.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(&[0xFF; 7])
+        .unwrap();
+    // Two days later, the resumed journal must read as fresh, or a sweep
+    // while the build embeds its first batch takes it for abandoned.
+    age(&journal, 2);
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut progress = Vec::new();
+    let index = store.shared().join("index");
+    let live = HashSet::from([global.pack.id()]);
+    let segment = store
+        .ensure_index(
+            "p",
+            global,
+            &spec,
+            2,
+            whole_files,
+            &[],
+            |texts| {
+                assert_eq!(
+                    files::sweep(&index, &live).unwrap(),
+                    0,
+                    "a journal in use was swept"
+                );
+                assert!(journal.exists());
+                seen.extend(texts.iter().map(|text| text.to_string()));
+                fake_embed(texts)
+            },
+            |at| progress.push(at),
+        )
+        .unwrap();
+    let unseen: Vec<String> = (0..10)
+        .map(|i| format!("passage {i}"))
+        .filter(|text| !embedded.contains(text))
+        .collect();
+    assert_eq!(seen, unseen, "only the unfinished batches were embedded");
+    assert_eq!(
+        progress,
+        [(2, 6), (4, 6), (6, 6)].map(|(done, total)| BuildProgress { done, total })
+    );
+    assert_eq!(segment.passages().len(), 10);
+    assert!(
+        !journal.exists(),
+        "the journal goes once the segment is in place"
+    );
+
+    // It is the segment a build in one go produces.
+    let one_go = IndexSpec {
+        chunker: "whole-file@2".to_string(),
+        ..spec.clone()
+    };
+    let whole = store
+        .ensure_index(
+            "p",
+            global,
+            &one_go,
+            100,
+            whole_files,
+            &[],
+            fake_embed,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(segment.passages(), whole.passages());
+    for row in 0..10 {
+        assert_eq!(segment.vector(row), whole.vector(row));
+    }
+}
+
+#[test]
+fn a_journal_drops_what_does_not_check_out() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("journal.partial");
+    let kept = [
+        (Digest::of(b"alpha"), vec![1.0, 2.0]),
+        (Digest::of(b"beta"), vec![3.0, 4.0]),
+    ];
+    Journal::start(&path, 2).unwrap().append(&kept).unwrap();
+    let (header, record) = (16, 32 + 2 * 4 + 8);
+    let whole = fs::read(&path).unwrap();
+    assert_eq!(whole.len(), header + 2 * record);
+
+    // A torn record, a page of zeros and a flipped bit in a vector each end
+    // the journal there, finite f32s or not; what precedes is kept.
+    let mut torn = whole.clone();
+    torn.truncate(header + record + record / 2);
+    let mut zeros = whole.clone();
+    zeros[header + record..].fill(0);
+    let mut flipped = whole.clone();
+    flipped[header + record + 33] ^= 1;
+    for damaged in [torn, zeros, flipped] {
+        fs::write(&path, &damaged).unwrap();
+        let (journal, records) = Journal::resume(&path).unwrap().unwrap();
+        assert_eq!(records.as_slice(), &kept[..1]);
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), whole[..header + record]);
+    }
+
+    // A journal another version wrote is not resumed at all.
+    let mut older = whole.clone();
+    older[8..12].fill(1);
+    fs::write(&path, &older).unwrap();
+    assert!(Journal::resume(&path).unwrap().is_none());
 }
 
 #[test]
@@ -385,6 +601,78 @@ fn an_edit_computed_under_the_lock_sees_the_latest_version() {
     assert_eq!(second.pack, first.pack);
     assert_eq!(second.applied, Vec::<String>::new());
     assert_eq!(first.applied, ["memory/a.md"]);
+}
+
+#[test]
+fn vectors_of_another_width_are_not_reused() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    store
+        .install_global(
+            "g",
+            pinned(""),
+            vec![file("a.md", "alpha"), file("b.md", "beta")],
+        )
+        .unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let spec = spec("m");
+    let journal = store
+        .shared()
+        .join("index")
+        .join(IndexSegment::partial_name(global.pack.id(), &spec));
+    let mut stale = Journal::start(&journal, 5).unwrap();
+    stale
+        .append(&[(Digest::of(b"alpha"), vec![1.0; 5])])
+        .unwrap();
+    drop(stale);
+    // The same model as far as the spec can tell, from when it gave other vectors.
+    let other = IndexSpec {
+        chunker: "whole-file@2".to_string(),
+        ..spec.clone()
+    };
+    store
+        .install_global("h", pinned(""), vec![file("a.md", "alpha")])
+        .unwrap();
+    let only_alpha = store
+        .snapshot("p")
+        .unwrap()
+        .bundles
+        .into_iter()
+        .find(|bundle| bundle.name.as_deref() == Some("h"))
+        .unwrap();
+    let wide = store
+        .ensure_index(
+            "p",
+            &only_alpha,
+            &other,
+            8,
+            whole_files,
+            &[],
+            |texts| Ok(texts.iter().map(|_| vec![1.0; 5]).collect()),
+            |_| {},
+        )
+        .unwrap();
+
+    let mut embedded = 0;
+    let segment = store
+        .ensure_index(
+            "p",
+            global,
+            &spec,
+            1,
+            whole_files,
+            &[&wide],
+            |texts| {
+                embedded += texts.len();
+                fake_embed(texts)
+            },
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(embedded, 2, "a vector of another width is not reused");
+    assert_eq!(segment.dimensions(), 2);
+    assert!(!journal.exists());
 }
 
 #[test]
@@ -611,7 +899,16 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
     let snapshot = store.snapshot("p").unwrap();
     let global = find(&snapshot, Origin::Global);
     let built = store
-        .ensure_index("p", global, &spec("m"), whole_files, &[], fake_embed)
+        .ensure_index(
+            "p",
+            global,
+            &spec("m"),
+            8,
+            whole_files,
+            &[],
+            fake_embed,
+            |_| {},
+        )
         .unwrap();
 
     let index = &files_in(&store.shared().join("index"), "idx")[0];
@@ -624,7 +921,16 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
     }
     fs::write(index, &good[..good.len() / 2]).unwrap();
     let rebuilt = store
-        .ensure_index("p", global, &spec("m"), whole_files, &[], fake_embed)
+        .ensure_index(
+            "p",
+            global,
+            &spec("m"),
+            8,
+            whole_files,
+            &[],
+            fake_embed,
+            |_| {},
+        )
         .unwrap();
     assert_eq!(rebuilt, built);
 
@@ -964,10 +1270,16 @@ fn kill_child() {
                 store.collect_garbage().unwrap();
             }
             "index" => {
+                // One passage per call, slowly, so a kill lands mid-build
+                // and the next indexer picks up the journal.
+                let slow = |texts: &[&str]| {
+                    thread::sleep(Duration::from_millis(20));
+                    fake_embed(texts)
+                };
                 let snapshot = store.snapshot("b").unwrap();
                 for bundle in &snapshot.bundles {
                     store
-                        .ensure_index("b", bundle, &spec("m"), whole_files, &[], fake_embed)
+                        .ensure_index("b", bundle, &spec("m"), 1, whole_files, &[], slow, |_| {})
                         .unwrap();
                 }
             }
@@ -1028,6 +1340,19 @@ fn commits_survive_killed_processes() {
                         assert!(now.0 >= last.0 && now.1 >= last.1, "{last:?} -> {now:?}");
                         for bundle in &snapshot.bundles {
                             bundle.pack.verify().unwrap();
+                            // An index is whole or absent, never torn, and a
+                            // killed build's journal never passes for one.
+                            if let Some(segment) =
+                                store.load_index(slug, bundle, &spec("m")).unwrap()
+                            {
+                                assert_eq!(segment.passages().len(), bundle.pack.entries().len());
+                                if !segment.passages().is_empty() {
+                                    assert_eq!(
+                                        segment.vector(0).len(),
+                                        segment.dimensions() as usize
+                                    );
+                                }
+                            }
                         }
                         (last, reads) = (now, reads + 1);
                     }

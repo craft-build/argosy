@@ -7,7 +7,7 @@
 //!
 //! Derived data: anything wrong with a segment means "build it again".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::{fs, io};
 
@@ -146,89 +146,83 @@ pub struct IndexSegment {
     vectors: Vec<f32>,
 }
 
-fn file_name(pack: Digest, spec: &IndexSpec) -> String {
-    format!("{pack}.{}.idx", spec.id())
+impl IndexSegment {
+    fn file_name(pack: Digest, spec: &IndexSpec) -> String {
+        format!("{pack}.{}.idx", spec.id())
+    }
+
+    /// Where a build of this pack under this spec keeps its finished batches
+    /// until the segment is written.
+    pub(super) fn partial_name(pack: Digest, spec: &IndexSpec) -> String {
+        format!("{pack}.{}.partial", spec.id())
+    }
 }
 
+/// One embedded text on its way into a journal or a segment.
+pub(super) type Record = (Digest, Vec<f32>);
+
 impl IndexSegment {
-    /// Indexes `pack`, taking vectors from `reuse` where the model and embedded
-    /// text match, and calling `embed` once for the distinct rest. The width
-    /// is whatever those vectors turn out to be: 0 for a lexical-only spec.
-    pub(super) fn build<E: From<StoreError>>(
+    /// Lends `spec` every vector in `reuse` whose model matches, fixing the
+    /// width at the first lender's: a segment of another width is passed over.
+    pub(super) fn lend(
+        reuse: &[&IndexSegment],
+        spec: &IndexSpec,
+        width: &mut Option<u32>,
+        known: &mut HashMap<Digest, Vec<f32>>,
+    ) {
+        for segment in reuse {
+            let lends = segment.spec.identity == spec.identity
+                && segment.dimensions > 0
+                && width.is_none_or(|width| width == segment.dimensions);
+            if lends {
+                *width = Some(segment.dimensions);
+                for (row, passage) in segment.passages.iter().enumerate() {
+                    known.insert(passage.embed_hash, segment.vector(row).to_vec());
+                }
+            }
+        }
+    }
+
+    /// The texts of `inputs` that `known` holds no vector for, each once, in
+    /// passage order.
+    pub(super) fn missing<'a>(
+        inputs: &'a [PassageInput],
+        known: &HashMap<Digest, Vec<f32>>,
+    ) -> Vec<(Digest, &'a str)> {
+        let mut seen: HashSet<Digest> = known.keys().copied().collect();
+        inputs
+            .iter()
+            .filter_map(|input| {
+                let hash = Digest::of(input.embed_text.as_bytes());
+                seen.insert(hash)
+                    .then_some((hash, input.embed_text.as_str()))
+            })
+            .collect()
+    }
+
+    /// Puts the segment together from `pack`'s passages and the vectors in
+    /// `known`. Every passage needs one when `dimensions` is not 0.
+    pub(super) fn assemble(
         pack: &Pack,
         spec: &IndexSpec,
+        dimensions: u32,
         inputs: Vec<PassageInput>,
-        reuse: &[&IndexSegment],
-        embed: impl FnOnce(&[&str]) -> std::result::Result<Vec<Vec<f32>>, E>,
-    ) -> std::result::Result<Self, E> {
-        let lexical = spec.mode == IndexMode::LexicalOnly;
-        let hashes: Vec<Digest> = inputs
-            .iter()
-            .map(|input| Digest::of(input.embed_text.as_bytes()))
-            .collect();
-
-        // Vectors from another model, or of another width, are not this model's.
-        let mut width: Option<u32> = None;
-        let mut known: HashMap<Digest, &[f32]> = HashMap::new();
-        if !lexical {
-            for segment in reuse {
-                let lends = segment.spec.identity == spec.identity
-                    && segment.dimensions > 0
-                    && width.is_none_or(|width| width == segment.dimensions);
-                if lends {
-                    width = Some(segment.dimensions);
-                    for (row, passage) in segment.passages.iter().enumerate() {
-                        known.insert(passage.embed_hash, segment.vector(row));
-                    }
-                }
-            }
-        }
-        let mut missing: HashMap<Digest, usize> = HashMap::new();
-        let mut texts: Vec<&str> = Vec::new();
-        if !lexical {
-            for (input, hash) in inputs.iter().zip(&hashes) {
-                if !known.contains_key(hash) && !missing.contains_key(hash) {
-                    missing.insert(*hash, texts.len());
-                    texts.push(&input.embed_text);
-                }
-            }
-        }
-        let fresh = if texts.is_empty() {
-            Vec::new()
-        } else {
-            embed(&texts)?
-        };
-        let learned = fresh.first().map_or(0, Vec::len);
-        let sound = |v: &Vec<f32>| v.len() == learned && v.iter().all(|x| x.is_finite());
-        let invalid = |reason: String| E::from(StoreError::InvalidIndex { reason });
-        if fresh.len() != texts.len() || !fresh.iter().all(sound) {
-            return Err(invalid(format!(
-                "expected {} finite vectors of one width from `{}`",
-                texts.len(),
-                spec.model()
-            )));
-        }
-        if !texts.is_empty() {
-            // Nothing was lent, so whatever came back is the width.
-            if learned == 0 {
-                return Err(invalid(format!("`{}` returned no vectors", spec.model())));
-            }
-            width = Some(learned as u32);
-        }
-        let width = width.unwrap_or(0) as usize;
-
+        known: &HashMap<Digest, Vec<f32>>,
+    ) -> Result<Self> {
+        let width = dimensions as usize;
         let mut vectors = Vec::with_capacity(inputs.len() * width);
-        for hash in &hashes {
-            match known.get(hash) {
-                Some(vector) => vectors.extend_from_slice(vector),
-                None if width > 0 => vectors.extend_from_slice(&fresh[missing[hash]]),
-                None => {}
+        let mut passages = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let embed_hash = Digest::of(input.embed_text.as_bytes());
+            if width > 0 {
+                let vector = known
+                    .get(&embed_hash)
+                    .ok_or_else(|| StoreError::InvalidIndex {
+                        reason: format!("no vector for a passage of `{}`", input.path),
+                    })?;
+                vectors.extend_from_slice(vector);
             }
-        }
-        let passages = inputs
-            .into_iter()
-            .zip(hashes)
-            .map(|(input, embed_hash)| Passage {
+            passages.push(Passage {
                 path: input.path,
                 ordinal: input.ordinal,
                 start: input.start,
@@ -237,19 +231,19 @@ impl IndexSegment {
                 end_line: input.end_line,
                 heading_path: input.heading_path,
                 embed_hash,
-            })
-            .collect();
+            });
+        }
         let segment = Self {
             pack: pack.id(),
             spec: spec.clone(),
-            dimensions: width as u32,
+            dimensions,
             passages,
             vectors,
         };
         if !segment.fits(pack) {
-            return Err(E::from(StoreError::InvalidIndex {
+            return Err(StoreError::InvalidIndex {
                 reason: "a passage lies outside its file".to_string(),
-            }));
+            });
         }
         Ok(segment)
     }
@@ -287,7 +281,7 @@ impl IndexSegment {
         header.raw(MAGIC);
         header.u32(VERSION);
         header.raw(&Digest::of(&body.0).0);
-        let name = file_name(self.pack, &self.spec);
+        let name = Self::file_name(self.pack, &self.spec);
         files::write_atomic(dir, &name, &[&header.0, &body.0], |_| Ok(()))
     }
 
@@ -300,7 +294,7 @@ impl IndexSegment {
         spec: &IndexSpec,
         width: Option<u32>,
     ) -> Result<Option<Self>> {
-        let path = dir.join(file_name(pack.id(), spec));
+        let path = dir.join(Self::file_name(pack.id(), spec));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
