@@ -429,7 +429,7 @@ fn scan_bundles(dir: &Path, exclude: Option<&str>) -> Vec<ScannedBundle> {
             continue;
         }
         if let Ok(argosy) = Argosy::open(&path) {
-            let mut scanned = scan_one(&argosy);
+            let mut scanned = scan_one(&argosy, &path);
             // An import that fails integrity verification is excluded
             // from every session — flag it here too, so the catalog never
             // presents as healthy what `argosy://_argosys` reports
@@ -451,13 +451,13 @@ fn scan_local(slot: &Path) -> Option<ScannedBundle> {
         return None;
     }
     let argosy = Argosy::open(&path).ok()?;
-    let mut scanned = scan_one(&argosy);
+    let mut scanned = scan_one(&argosy, &path);
     scanned.info.writable = true;
     Some(scanned)
 }
 
-/// Summarizes one opened bundle and collects its concept ids.
-fn scan_one(argosy: &Argosy) -> ScannedBundle {
+/// Summarizes one opened bundle, scanned from `root`, and collects its concept ids.
+fn scan_one(argosy: &Argosy, root: &Path) -> ScannedBundle {
     let mut ids = Vec::new();
     for namespace in argosy.namespaces_present() {
         if let Ok(concepts) = argosy.concepts(&namespace) {
@@ -468,7 +468,7 @@ fn scan_one(argosy: &Argosy) -> ScannedBundle {
         info: BundleInfo {
             name: argosy.manifest().name().to_string(),
             description: argosy.manifest().description().map(str::to_string),
-            root: argosy.root().to_path_buf(),
+            root: root.to_path_buf(),
             writable: false,
             argosy_version: argosy.manifest().argosy_version().to_string(),
             contents: counts(argosy),

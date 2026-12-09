@@ -47,12 +47,8 @@ fn open_valid_fixture_lists_all_reserved_and_custom_namespaces() {
             Namespace::Custom("roadmap".to_string()),
         ]
     );
-    assert!(argosy.namespace_dir(&Namespace::Skill).is_some());
-    assert!(
-        argosy
-            .namespace_dir(&Namespace::Custom("nope".to_string()))
-            .is_none()
-    );
+    assert!(argosy.has_namespace(&Namespace::Skill));
+    assert!(!argosy.has_namespace(&Namespace::Custom("nope".to_string())));
 }
 
 #[test]
@@ -248,11 +244,7 @@ fn custom_namespace_rejects_path_traversal() {
     }
     // Even a directly constructed `Custom` cannot escape the bundle root.
     let argosy = Argosy::open(fixture("valid-acme-billing")).unwrap();
-    assert!(
-        argosy
-            .namespace_dir(&Namespace::Custom("..".into()))
-            .is_none()
-    );
+    assert!(!argosy.has_namespace(&Namespace::Custom("..".into())));
     assert!(
         argosy
             .concepts(&Namespace::Custom("../../etc".into()))
@@ -282,7 +274,7 @@ fn symlinked_namespace_is_not_entered() {
     std::os::unix::fs::symlink(outside.path(), root.join("skill")).unwrap();
 
     let argosy = Argosy::open(root).unwrap();
-    assert!(argosy.namespace_dir(&Namespace::Skill).is_none());
+    assert!(!argosy.has_namespace(&Namespace::Skill));
     assert!(!argosy.namespaces_present().contains(&Namespace::Skill));
     assert!(argosy.concepts(&Namespace::Skill).unwrap().is_empty());
 }

@@ -30,7 +30,7 @@ pub(crate) struct WalkResult {
 /// Skips `.argosy/` and `.git/` (derivative metadata); skipping `.git` also
 /// keeps `bundle_content_hash` identical across clones. Directory symlinks
 /// are never followed, so cycles are impossible.
-pub(crate) fn walk_bundle(root: &Path, rel: &Path, walk: &mut WalkResult) {
+fn walk_bundle(root: &Path, rel: &Path, walk: &mut WalkResult) {
     let rd = match fs::read_dir(root.join(rel)) {
         Ok(rd) => rd,
         Err(e) => {
@@ -74,7 +74,7 @@ pub(crate) fn walk_bundle(root: &Path, rel: &Path, walk: &mut WalkResult) {
 }
 
 /// Walks `root.join(rel)`, returning entries and read failures sorted by relative path.
-pub(crate) fn sorted_walk(root: &Path, rel: &Path) -> WalkResult {
+pub(super) fn sorted_walk(root: &Path, rel: &Path) -> WalkResult {
     let mut walk = WalkResult::default();
     walk_bundle(root, rel, &mut walk);
     walk.entries.sort_by(|a, b| a.rel.cmp(&b.rel));

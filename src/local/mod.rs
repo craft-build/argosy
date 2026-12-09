@@ -8,7 +8,7 @@ mod tests;
 use yaml_serde::Value;
 
 use std::ops::Deref;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::bundle::{Argosy, Namespace, Severity};
 use crate::concept::{Concept, ConceptId};
@@ -125,15 +125,27 @@ fn contract_violation(
 
 /// The local, writable argosy — the only type with write APIs.
 ///
-/// Derefs to [`Argosy`], so every read API is available unchanged.
+/// Derefs to [`Argosy`], so every read API is available unchanged. It is
+/// always a directory, since the write surface below writes files.
 #[derive(Debug)]
-pub struct LocalArgosy(Argosy);
+pub struct LocalArgosy {
+    argosy: Argosy,
+    root: PathBuf,
+}
 
 impl Deref for LocalArgosy {
     type Target = Argosy;
 
     fn deref(&self) -> &Argosy {
-        &self.0
+        &self.argosy
+    }
+}
+
+impl LocalArgosy {
+    /// The directory this local argosy is written to. Unlike
+    /// [`Argosy::root`], it is always known here.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 }
 

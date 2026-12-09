@@ -141,11 +141,6 @@ pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
 }
 
-/// True iff `path` is a real file, so a concept can never be read through a symlink.
-pub(crate) fn is_real_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
-}
-
 /// Extracts a string-ish scalar, tolerating unquoted YAML numbers/bools.
 pub(super) fn scalar_str(value: &Value) -> Option<String> {
     match value {

@@ -47,6 +47,11 @@ jobs:
       - name: Run store tests
         run: |
           cargo test --lib --no-default-features --features default-index,mcp store::tests::
+      # The pack form rebuilds relative paths from `/`-separated strings; the
+      # parity sweep must agree with the directory form under Windows separators too.
+      - name: Read bundles from packs
+        run: |
+          cargo test --lib --no-default-features --features default-index,mcp package::tests::pack::
 
   # Every non-default feature combination must at least compile: the test
   # matrix above needs `default-index` and `mcp` for the test crates, so a

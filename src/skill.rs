@@ -3,19 +3,16 @@
 //! [`Skill::list`] is tolerant, and [`validate`] surfaces the breakage.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use snafu::ResultExt;
-
-use crate::bundle::{Argosy, Finding, Namespace, Severity, is_real_dir, is_real_file};
+use crate::bundle::{Argosy, BundleFiles, EntryKind, Finding, Namespace, Severity};
 use crate::concept::{Concept, ConceptId};
-use crate::error::{IoSnafu, Result};
+use crate::error::Result;
 
 /// The `type` every skill entry-point concept must carry.
 const TYPE: &str = "Skill";
 
-/// How a skill is laid out on disk.
+/// How a skill is laid out in the bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillForm {
     /// A single concept file directly under `skill/`.
@@ -28,8 +25,6 @@ pub enum SkillForm {
 /// A discovered skill: its name, entry-point concept id, and routing description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
-    /// The bundle's `skill/` directory.
-    pub namespace_dir: PathBuf,
     /// The entry point's file stem, e.g. `deploy` for either form.
     pub name: String,
     /// The entry-point concept's id within the bundle.
@@ -44,12 +39,13 @@ impl Skill {
     /// Lists every contract-satisfying skill under `skill/`, sorted by name;
     /// failing candidates are skipped silently — see [`Argosy::validate_skills`].
     pub fn list(argosy: &Argosy) -> Result<Vec<Skill>> {
-        let Some(ns_dir) = argosy.namespace_dir(&Namespace::Skill) else {
+        if !argosy.has_namespace(&Namespace::Skill) {
             return Ok(Vec::new());
-        };
+        }
+        let source = argosy.source();
         let mut skills = Vec::new();
-        for candidate in candidates(&ns_dir)? {
-            if let Some(skill) = load(&candidate, &ns_dir, argosy.root()) {
+        for candidate in candidates(source)? {
+            if let Some(skill) = load(&candidate, source) {
                 skills.push(skill);
             }
         }
@@ -67,54 +63,42 @@ struct Candidate {
 
 /// Enumerates top-level candidates, skipping OKF listing files and stray
 /// non-markdown files (a validation question, not discovery).
-fn candidates(ns_dir: &Path) -> Result<Vec<Candidate>> {
-    let rd = fs::read_dir(ns_dir).context(IoSnafu {
-        path: ns_dir.to_path_buf(),
-    })?;
-    let mut entries: Vec<fs::DirEntry> = rd.filter_map(std::result::Result::ok).collect();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
+fn candidates(files: &impl BundleFiles) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    for entry in entries {
-        let name = entry.file_name();
+    for (name, kind) in files.read_dir(Path::new("skill"))? {
         let Some(name) = name.to_str() else { continue };
-        // A derivative artifact, not content — skipped as `walk_bundle` does.
-        if name == ".argosy" {
-            continue;
-        }
-        // A stat failure must not poison the listing; the structural layer reports it.
-        let Ok(ty) = entry.file_type() else {
-            continue;
-        };
-        if ty.is_dir() {
-            out.push(Candidate {
-                entry_rel: PathBuf::from("skill").join(name).join(format!("{name}.md")),
-                form: SkillForm::Directory {
-                    root: PathBuf::from("skill").join(name),
-                },
-            });
-        } else if ty.is_file()
-            && !Namespace::is_listing_file(name)
-            && Path::new(name).extension() == Some(OsStr::new("md"))
-        {
-            out.push(Candidate {
-                entry_rel: PathBuf::from("skill").join(name),
-                form: SkillForm::SingleFile,
-            });
+        let base = PathBuf::from("skill").join(name);
+        match kind {
+            EntryKind::Dir => out.push(Candidate {
+                entry_rel: base.join(format!("{name}.md")),
+                form: SkillForm::Directory { root: base },
+            }),
+            EntryKind::File
+                if !Namespace::is_listing_file(name)
+                    && Path::new(name).extension() == Some(OsStr::new("md")) =>
+            {
+                out.push(Candidate {
+                    entry_rel: base,
+                    form: SkillForm::SingleFile,
+                })
+            }
+            _ => {}
         }
     }
     Ok(out)
 }
 
+/// The concept at `rel`, or `None` if it cannot be read or parsed. A symlink
+/// is never read, so a symlinked entry point is not a skill.
+fn parse(files: &impl BundleFiles, rel: &Path) -> Option<Concept> {
+    let bytes = files.read(rel).ok()?;
+    Concept::from_bytes(&bytes?, rel).ok()
+}
+
 /// Builds the typed view of a candidate, or `None` if it violates the
 /// entry-point contract.
-fn load(candidate: &Candidate, ns_dir: &Path, root: &Path) -> Option<Skill> {
-    let path = root.join(&candidate.entry_rel);
-    // Reads never follow symlinks: a symlinked entry point is not a skill.
-    if !is_real_file(&path) {
-        return None;
-    }
-    let concept = Concept::from_file(&path).ok()?;
+fn load(candidate: &Candidate, files: &impl BundleFiles) -> Option<Skill> {
+    let concept = parse(files, &candidate.entry_rel)?;
     if concept.concept_type().map(str::trim) != Some(TYPE) {
         return None;
     }
@@ -123,7 +107,6 @@ fn load(candidate: &Candidate, ns_dir: &Path, root: &Path) -> Option<Skill> {
         return None;
     }
     Some(Skill {
-        namespace_dir: ns_dir.to_path_buf(),
         name: candidate
             .entry_rel
             .file_stem()
@@ -135,124 +118,110 @@ fn load(candidate: &Candidate, ns_dir: &Path, root: &Path) -> Option<Skill> {
     })
 }
 
-/// Validates the `skill/` namespace contract of the bundle at `root`;
+/// Validates the `skill/` namespace contract of the bundle in `files`;
 /// structural failures are [`Argosy::validate`]'s job and are skipped here
 /// rather than doubly reported.
-pub(crate) fn validate(root: &Path) -> Vec<Finding> {
-    let ns_dir = root.join("skill");
+pub(crate) fn validate(files: &impl BundleFiles) -> Vec<Finding> {
+    let ns_dir = Path::new("skill");
     // A symlinked namespace reads as absent, as in listing, or validation
     // would report on files outside the bundle.
-    if !is_real_dir(&ns_dir) {
+    if files.kind(ns_dir) != Some(EntryKind::Dir) {
         return Vec::new();
     }
     let mut findings = Vec::new();
     // An unreadable `skill/` is already the structural layer's finding.
-    let mut entries: Vec<fs::DirEntry> = match fs::read_dir(&ns_dir) {
-        Ok(rd) => rd.filter_map(std::result::Result::ok).collect(),
+    let entries = match files.read_dir(ns_dir) {
+        Ok(entries) => entries,
         Err(_) => return findings,
     };
-    entries.sort_by_key(std::fs::DirEntry::file_name);
 
-    for entry in entries {
-        let name = entry.file_name();
+    for (name, kind) in entries {
         let name = name.to_string_lossy().into_owned();
-        if name == ".argosy" {
-            continue; // derivative index dir, consistent with `walk_bundle`
-        }
         let rel = PathBuf::from("skill").join(&name);
-        // A per-entry stat failure is already the structural layer's finding.
-        let Ok(ty) = entry.file_type() else {
-            continue;
-        };
-        // A symlinked entry is the structural layer's finding; contract
-        // checks would read through the link.
-        if ty.is_symlink() {
-            continue;
-        }
-
-        if ty.is_file() {
-            if Namespace::is_listing_file(&name) {
-                continue;
+        match kind {
+            // A symlinked entry is the structural layer's finding; contract
+            // checks would read through the link.
+            EntryKind::Symlink => continue,
+            EntryKind::File => {
+                if Namespace::is_listing_file(&name) {
+                    continue;
+                }
+                if Path::new(&name).extension() != Some(OsStr::new("md")) {
+                    findings.push(Finding::new(
+                        Severity::Warning,
+                        Some("SKL-1"),
+                        Some(rel),
+                        "a skill is a markdown concept file or a directory; this stray file \
+                         is neither (SKL-1)",
+                    ));
+                    continue;
+                }
+                if let Some(concept) = parse(files, &rel) {
+                    entry_point_findings(&rel, &concept, &mut findings);
+                }
             }
-            if Path::new(&name).extension() != Some(OsStr::new("md")) {
-                findings.push(Finding::new(
-                    Severity::Warning,
-                    Some("SKL-1"),
-                    Some(rel),
-                    "a skill is a markdown concept file or a directory; this stray file \
-                     is neither (SKL-1)",
-                ));
-                continue;
+            EntryKind::Dir => {
+                // An unreadable skill directory is the structural layer's
+                // finding; the entry point's presence there would be a guess.
+                let dir_entries = match files.read_dir(&rel) {
+                    Ok(entries) => entries,
+                    Err(_) => continue,
+                };
+                let entry_name = format!("{name}.md");
+                let entry_rel = rel.join(&entry_name);
+                // The entry point must exist as a file — a directory named
+                // `deploy.md` does not count. A symlinked entry point is the
+                // structural layer's, so treat it as seen.
+                let entry_point = dir_entries
+                    .iter()
+                    .find(|(n, _)| n == OsStr::new(&entry_name));
+                let entry_point_file = entry_point
+                    .is_some_and(|(_, kind)| matches!(kind, EntryKind::File | EntryKind::Symlink));
+                if !entry_point_file {
+                    findings.push(Finding::new(
+                        Severity::Error,
+                        Some("SKL-2"),
+                        Some(rel.clone()),
+                        format!(
+                            "directory-form skill `skill/{name}/` must contain its entry point \
+                             `{entry_name}`"
+                        ),
+                    ));
+                    continue;
+                }
+                if entry_point.is_some_and(|(_, kind)| *kind == EntryKind::Symlink) {
+                    continue;
+                }
+                if let Some(concept) = parse(files, &entry_rel) {
+                    entry_point_findings(&entry_rel, &concept, &mut findings);
+                }
+                // Info only: nothing enforceable — mandating `references/`
+                // would penalize legitimate layouts.
+                let stray = dir_entries.iter().any(|(n, _)| {
+                    let s = n.to_str().unwrap_or("");
+                    s != entry_name
+                        && s != "references"
+                        && s != ".argosy"
+                        // OKF listing/history files are legitimate anywhere.
+                        && !Namespace::is_listing_file(s)
+                });
+                if stray {
+                    findings.push(Finding::new(
+                        Severity::Info,
+                        Some("SKL-6"),
+                        Some(rel),
+                        "supporting materials live outside `references/`; the `references/` \
+                         convention keeps entry points uncluttered (SKL-6)",
+                    ));
+                }
             }
-            if let Ok(concept) = Concept::from_file(root.join(&rel)) {
-                entry_point_findings(&rel, &concept, &mut findings);
-            }
-        } else if ty.is_dir() {
-            // An unreadable skill directory is the structural layer's
-            // finding; the entry point's presence there would be a guess.
-            let Ok(dir_entries) = fs::read_dir(root.join(&rel)) else {
-                continue;
-            };
-            let dir_entries: Vec<fs::DirEntry> =
-                dir_entries.filter_map(std::result::Result::ok).collect();
-            let entry_name = format!("{name}.md");
-            let entry_rel = rel.join(&entry_name);
-            // The entry point must exist as a file — a directory named
-            // `deploy.md` does not count. A symlinked or unstatable entry
-            // is the structural layer's, so treat it as seen.
-            let entry_point = dir_entries
-                .iter()
-                .find(|e| e.file_name() == *OsStr::new(&entry_name));
-            let entry_point_file = entry_point.is_some_and(|e| {
-                e.file_type()
-                    .map_or(true, |t| t.is_file() || t.is_symlink())
-            });
-            if !entry_point_file {
-                findings.push(Finding::new(
-                    Severity::Error,
-                    Some("SKL-2"),
-                    Some(rel.clone()),
-                    format!(
-                        "directory-form skill `skill/{name}/` must contain its entry point \
-                         `{entry_name}`"
-                    ),
-                ));
-                continue;
-            }
-            if entry_point.is_some_and(|e| e.file_type().is_ok_and(|t| t.is_symlink())) {
-                continue;
-            }
-            if let Ok(concept) = Concept::from_file(root.join(&entry_rel)) {
-                entry_point_findings(&entry_rel, &concept, &mut findings);
-            }
-            // Info only: nothing enforceable — mandating `references/`
-            // would penalize legitimate layouts.
-            let stray = dir_entries.iter().any(|e| {
-                let n = e.file_name();
-                let s = n.to_str().unwrap_or("");
-                n != *OsStr::new(&entry_name)
-                    && n != "references"
-                    && n != ".argosy"
-                    // OKF listing/history files are legitimate anywhere.
-                    && !Namespace::is_listing_file(s)
-            });
-            if stray {
-                findings.push(Finding::new(
-                    Severity::Info,
-                    Some("SKL-6"),
-                    Some(rel),
-                    "supporting materials live outside `references/`; the `references/` \
-                     convention keeps entry points uncluttered (SKL-6)",
-                ));
-            }
-        } else {
-            findings.push(Finding::new(
+            EntryKind::Other => findings.push(Finding::new(
                 Severity::Error,
                 Some("SKL-1"),
                 Some(rel),
                 "a skill must be a markdown concept file or a directory; this entry is \
                  neither (SKL-1)",
-            ));
+            )),
         }
     }
     findings
@@ -300,13 +269,14 @@ impl Argosy {
     /// Validates only the `skill/` namespace contract, rather than the full
     /// [`Argosy::validate`] report.
     pub fn validate_skills(&self) -> Vec<Finding> {
-        validate(self.root())
+        validate(self.source())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::Source;
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -372,7 +342,7 @@ mod tests {
 
     #[test]
     fn skl1_stray_non_markdown_file_is_a_warning() {
-        let findings = validate(&fixture("skill-stray-file"));
+        let findings = validate(&Source::directory(fixture("skill-stray-file")));
         assert_eq!(
             error_ids(&findings),
             vec![],
@@ -391,20 +361,20 @@ mod tests {
 
     #[test]
     fn skl2_directory_skill_requires_entry_point() {
-        let findings = validate(&fixture("skill-missing-entry-point"));
+        let findings = validate(&Source::directory(fixture("skill-missing-entry-point")));
         assert_eq!(error_ids(&findings), vec![Some("SKL-2")]);
         assert_eq!(findings[0].path.as_deref(), Some(Path::new("skill/deploy")));
     }
 
     #[test]
     fn skl3_skill_entry_point_must_be_typed_skill() {
-        let findings = validate(&fixture("skill-wrong-type"));
+        let findings = validate(&Source::directory(fixture("skill-wrong-type")));
         assert_eq!(error_ids(&findings), vec![Some("SKL-3")]);
     }
 
     #[test]
     fn skl1_untyped_skill_is_the_generic_passes_job() {
-        assert!(validate(&fixture("skill-untyped")).is_empty());
+        assert!(validate(&Source::directory(fixture("skill-untyped"))).is_empty());
         let report = Argosy::validate(fixture("skill-untyped"));
         let ids: Vec<_> = report.errors().map(|f| f.id).collect();
         // `skill/` has no conformance ID of its own, so the finding carries
@@ -414,19 +384,19 @@ mod tests {
 
     #[test]
     fn skl4_skill_requires_description() {
-        let findings = validate(&fixture("skill-missing-description"));
+        let findings = validate(&Source::directory(fixture("skill-missing-description")));
         assert_eq!(error_ids(&findings), vec![Some("SKL-4")]);
     }
 
     #[test]
     fn skl5_skill_requires_nonempty_body() {
-        let findings = validate(&fixture("skill-empty-body"));
+        let findings = validate(&Source::directory(fixture("skill-empty-body")));
         assert_eq!(error_ids(&findings), vec![Some("SKL-5")]);
     }
 
     #[test]
     fn skl6_materials_outside_references_are_info_only() {
-        let findings = validate(&fixture("skill-stray-materials"));
+        let findings = validate(&Source::directory(fixture("skill-stray-materials")));
         assert!(error_ids(&findings).is_empty());
         let infos: Vec<_> = findings
             .iter()
@@ -434,7 +404,7 @@ mod tests {
             .collect();
         assert_eq!(infos.len(), 1);
         // The valid fixture keeps materials under `references/` — no finding.
-        assert!(validate(&fixture("valid-acme-billing")).is_empty());
+        assert!(validate(&Source::directory(fixture("valid-acme-billing"))).is_empty());
     }
 
     #[test]
@@ -451,11 +421,11 @@ mod tests {
     /// `(relative path, contents)` files.
     fn temp_bundle(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("argosy.md"), MANIFEST).unwrap();
+        std::fs::write(dir.path().join("argosy.md"), MANIFEST).unwrap();
         for (rel, contents) in files {
             let path = dir.path().join(rel);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
         }
         dir
     }
@@ -466,7 +436,7 @@ mod tests {
             ("skill/.argosy/index.db", "placeholder"),
             ("skill/deploy.md", VALID_SKILL),
         ]);
-        assert_eq!(validate(bundle.path()), vec![]);
+        assert_eq!(validate(&Source::directory(bundle.path())), vec![]);
         let argosy = Argosy::open(bundle.path()).unwrap();
         let skills = Skill::list(&argosy).unwrap();
         assert_eq!(skills.len(), 1);
@@ -479,7 +449,7 @@ mod tests {
             "skill/deploy.md",
             "---\ntype: \"\"\ndescription: d\n---\nbody\n",
         )]);
-        assert_eq!(validate(bundle.path()), vec![]);
+        assert_eq!(validate(&Source::directory(bundle.path())), vec![]);
         let report = Argosy::validate(bundle.path());
         let errors: Vec<_> = report.errors().collect();
         assert_eq!(errors.len(), 1);
@@ -493,8 +463,8 @@ mod tests {
     #[test]
     fn skl2_entry_point_must_be_a_file_not_a_directory() {
         let bundle = temp_bundle(&[]);
-        fs::create_dir_all(bundle.path().join("skill/deploy/deploy.md")).unwrap();
-        let findings = validate(bundle.path());
+        std::fs::create_dir_all(bundle.path().join("skill/deploy/deploy.md")).unwrap();
+        let findings = validate(&Source::directory(bundle.path()));
         assert_eq!(error_ids(&findings), vec![Some("SKL-2")]);
     }
 
@@ -504,7 +474,7 @@ mod tests {
             ("skill/deploy/deploy.md", VALID_SKILL),
             ("skill/deploy/index.md", "# skill index\n"),
         ]);
-        assert_eq!(validate(bundle.path()), vec![]);
+        assert_eq!(validate(&Source::directory(bundle.path())), vec![]);
     }
 
     /// Symlinked entry points are not skills: reads never follow symlinks.
@@ -525,7 +495,7 @@ mod tests {
         let names: Vec<_> = skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["real"]);
         // Validation stays silent: symlink reporting belongs to the structural layer.
-        assert_eq!(validate(bundle.path()), vec![]);
+        assert_eq!(validate(&Source::directory(bundle.path())), vec![]);
     }
 
     /// A symlinked `skill/` namespace reads as absent in validation.
@@ -539,7 +509,7 @@ mod tests {
         let bundle = temp_bundle(&[]);
         std::os::unix::fs::symlink(outside.path(), bundle.path().join("skill")).unwrap();
 
-        assert!(validate(bundle.path()).is_empty());
+        assert!(validate(&Source::directory(bundle.path())).is_empty());
         // The structural layer owns the symlinked-namespace finding (STR-7).
         let report = Argosy::validate(bundle.path());
         let ids: Vec<_> = report.errors().map(|f| f.id).collect();

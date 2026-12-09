@@ -118,6 +118,16 @@ pub enum ArgosyRef<'a> {
     Imported(&'a Argosy),
 }
 
+impl<'a> ArgosyRef<'a> {
+    /// The argosy either variant refers to, for reading.
+    pub fn argosy(&self) -> &'a Argosy {
+        match self {
+            Self::Local(local) => local,
+            Self::Imported(argosy) => argosy,
+        }
+    }
+}
+
 /// A skill in an aggregate listing, tagged with its origin argosy and
 /// whether a higher-precedence argosy shadows it under the same name.
 #[derive(Debug, Clone)]
@@ -300,10 +310,10 @@ impl ProjectContext {
             .map(ArgosyRef::Imported)
     }
 
-    /// Resolves a qualified id to its concept, reading the file at the id's
-    /// bundle-relative path.
+    /// Resolves a qualified id to its concept, reading it through its
+    /// bundle's source.
     ///
-    /// Refuses ids outside their namespace; symlinks are never followed.
+    /// Refuses ids outside their namespace; a symlinked path is never read.
     pub fn resolve(&self, qid: &QualifiedConceptId) -> Result<Concept> {
         let first = qid.id.as_str().split('/').next().unwrap_or_default();
         ensure!(
@@ -327,26 +337,15 @@ impl ProjectContext {
             }
         };
         let not_found = || crate::error::ConceptNotFoundSnafu { id: qid.id.clone() }.fail();
-        // A symlinked namespace dir counts as absent crate-wide (`Argosy::namespace_dir`).
-        if argosy.namespace_dir(&qid.namespace).is_none() {
+        // A symlinked namespace dir counts as absent crate-wide.
+        if !argosy.has_namespace(&qid.namespace) {
             return not_found();
         }
-        let mut cursor = argosy.root().to_path_buf();
-        let mut target = None;
-        for component in qid.id.to_relative_path().components() {
-            cursor.push(component);
-            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-                return not_found();
-            };
-            if meta.file_type().is_symlink() {
-                return not_found();
-            }
-            target = Some(meta);
-        }
-        if !target.is_some_and(|m| m.file_type().is_file()) {
+        let rel = qid.id.to_relative_path();
+        let Some(bytes) = argosy.read(&rel)? else {
             return not_found();
-        }
-        Concept::from_file(cursor)
+        };
+        Concept::from_bytes(&bytes, &rel)
     }
 
     /// Parses `uri` ([`QualifiedConceptId::from_uri`]) and resolves it

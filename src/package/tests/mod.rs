@@ -1,6 +1,7 @@
 //! Unit tests for packaging, integrity, and YAML import.
 
 mod import;
+mod pack;
 mod packaging;
 
 use std::fs;

@@ -125,7 +125,7 @@ fn ask_fails_open_when_the_endpoint_errors() {
 fn ask_candidates_collapse_passages_to_one_per_concept() {
     // Without collapsing, one long document could fill the list with duplicate options.
     let rig = rig();
-    let root = rig._local.path().to_path_buf();
+    let root = rig.local.path().to_path_buf();
     let filler = "quasar telemetry handshake protocol ".repeat(60);
     let long = format!(
         "---\ntype: Note\ndescription: Long protocol note.\n---\n\
