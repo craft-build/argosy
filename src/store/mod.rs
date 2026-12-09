@@ -46,6 +46,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -464,30 +465,52 @@ impl Store {
         self.commit_local(slug, |_| Ok(((), edits)))
     }
 
-    /// Deletes shared packs, and their index segments, that no manifest lists.
-    /// Returns how many files went.
+    /// Deletes shared packs, and their index segments, that no manifest lists,
+    /// and index segments of live packs built for specs not in
+    /// `wanted_specs` once they are a month old. Returns how many files went.
     ///
     /// One unreadable project manifest stops the whole run: its references are
     /// unknown, so nothing is provably unused.
-    pub fn collect_garbage(&self) -> Result<usize> {
+    pub fn collect_garbage(&self, wanted_specs: &HashSet<Digest>) -> Result<usize> {
         let _shared = self.lock_shared()?;
-        let mut live: HashSet<Digest> = HashSet::new();
-        let mut mark = |dir: &Path| -> Result<()> {
-            let manifest = Manifest::load(dir)?;
-            live.extend(manifest.imports.values().map(|import| import.pack));
-            Ok(())
-        };
-        mark(&self.global_dir())?;
+        let global = Manifest::load(&self.global_dir())?;
         let projects = self.root.join("projects");
+        let mut listed: Vec<(PathBuf, Manifest)> = Vec::new();
         for entry in fs::read_dir(&projects).map_err(io_at(&projects))? {
             // Stray files, such as `.DS_Store`, are not projects.
             let path = entry.map_err(io_at(&projects))?.path();
             if path.is_dir() {
-                mark(&path)?;
+                let manifest = Manifest::load(&path)?;
+                listed.push((path, manifest));
             }
         }
-        Ok(files::sweep(&self.shared().join("packs"), &live)?
-            + files::sweep(&self.shared().join("index"), &live)?)
+        let live: HashSet<Digest> = listed
+            .iter()
+            .map(|(_, manifest)| manifest)
+            .chain(once(&global))
+            .flat_map(|manifest| manifest.imports.values().map(|import| import.pack))
+            .collect();
+        let shared_index = self.shared().join("index");
+        let mut removed = files::sweep(&self.shared().join("packs"), &live)?
+            + files::sweep(&shared_index, &live)?
+            + files::sweep_stale_specs(&shared_index, &live, wanted_specs)?;
+        for (dir, _) in listed {
+            // Under the project's lock, from a manifest read now: a commit or
+            // a build that landed since the survey is not swept as unlisted.
+            let _project = FileLock::acquire(&dir.join("LOCK"))?;
+            let manifest = Manifest::load(&dir)?;
+            let live: HashSet<Digest> = manifest
+                .local
+                .iter()
+                .map(|local| local.pack)
+                .chain(manifest.previous.iter().map(|version| version.pack))
+                .chain(manifest.imports.values().map(|import| import.pack))
+                .collect();
+            let index = dir.join("index");
+            removed += files::sweep(&index, &live)?
+                + files::sweep_stale_specs(&index, &live, wanted_specs)?;
+        }
+        Ok(removed)
     }
 
     /// The stored index segment for `bundle` under `spec`, or `None` when it has

@@ -1,6 +1,6 @@
 //! Store tests, including one that kills writer processes at random.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1075,20 +1075,95 @@ fn garbage_collection_keeps_everything_still_listed() {
         .unwrap();
     fs::write(store.root.join("projects/.DS_Store"), "").unwrap();
 
-    assert_eq!(store.collect_garbage().unwrap(), 1, "only `old` is unused");
+    assert_eq!(
+        store.collect_garbage(&HashSet::new()).unwrap(),
+        1,
+        "only `old` is unused"
+    );
     assert!(store.remove_project_import("p", "i").unwrap());
     assert!(!store.remove_project_import("p", "i").unwrap());
-    assert_eq!(store.collect_garbage().unwrap(), 0, "`q` still uses it");
+    assert_eq!(
+        store.collect_garbage(&HashSet::new()).unwrap(),
+        0,
+        "`q` still uses it"
+    );
 
     // With one project unreadable, nothing is provably unused.
     let manifest = store.project_dir("q").unwrap().join("MANIFEST");
     let good = fs::read(&manifest).unwrap();
     fs::write(&manifest, "scribble").unwrap();
     assert!(store.remove_global("g").unwrap());
-    assert!(store.collect_garbage().is_err());
+    assert!(store.collect_garbage(&HashSet::new()).is_err());
     fs::write(&manifest, good).unwrap();
-    assert_eq!(store.collect_garbage().unwrap(), 1);
+    assert_eq!(store.collect_garbage(&HashSet::new()).unwrap(), 1);
     assert_eq!(store.snapshot("q").unwrap().bundles.len(), 1);
+}
+
+#[test]
+fn garbage_collection_sweeps_a_project_under_its_lock() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let first = store
+        .commit_local_edits("p", vec![put("a.md", "one", Expect::Absent)])
+        .unwrap()
+        .pack;
+    let (lock, dir) = store.lock_project("p").unwrap();
+
+    // With the lock held, collection must not reach the project at all.
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = store.clone();
+    thread::spawn(move || {
+        let _ = done.send(worker.collect_garbage(&HashSet::new()));
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_millis(300)).is_err(),
+        "collection did not wait for the project lock"
+    );
+
+    // A commit lands meanwhile, and a build, which takes no scope lock,
+    // writes its segment: neither is in the listing collection took first.
+    let (now, spec) = (SystemTime::now(), spec("m"));
+    let second = Pack::write(&dir.join("packs"), vec![file("a.md", "two")]).unwrap();
+    let mut manifest = Manifest::load(&dir).unwrap();
+    manifest.local = Some(Local {
+        pack: second,
+        since: now,
+    });
+    manifest.previous = vec![Version {
+        pack: first,
+        since: now,
+        saved: now,
+    }];
+    manifest.commit(&dir).unwrap();
+    let bundle = Bundle {
+        name: None,
+        origin: Origin::Local,
+        pin: None,
+        pack: Pack::open(&dir.join("packs"), second).unwrap(),
+    };
+    let segment = store
+        .ensure_index("p", &bundle, &spec, 8, whole_files, &[], fake_embed, |_| {})
+        .unwrap();
+    drop(lock);
+
+    assert_eq!(
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let built = dir
+        .join("index")
+        .join(format!("{}.{}.idx", second, spec.id()));
+    assert!(
+        built.exists(),
+        "the new version's segment was swept as unlisted"
+    );
+    assert_eq!(
+        store.load_index("p", &bundle, &spec).unwrap(),
+        Some(segment)
+    );
 }
 
 #[cfg(unix)]
@@ -1110,6 +1185,97 @@ fn a_committed_write_is_not_reported_as_failed() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     written.expect("the name was taken; only the directory flush failed");
     assert_eq!(fs::read_to_string(dir.join("file")).unwrap(), "content");
+}
+
+#[test]
+fn stale_spec_segments_of_live_packs_go_after_a_month() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let bundle = || vec![file("a.md", "alpha"), file("b.md", "beta")];
+    store.install_global("g", pinned(""), bundle()).unwrap();
+    for path in ["a.md", "b.md"] {
+        let text = path.trim_end_matches(".md");
+        store
+            .commit_local_edits("p", vec![put(path, text, Expect::Absent)])
+            .unwrap();
+    }
+    let snapshot = store.snapshot("p").unwrap();
+    let wanted = HashSet::from([spec("m").id()]);
+
+    // Segments of pulled bundles live in the shared index; the local
+    // bundle's live in the project's.
+    for origin in [Origin::Global, Origin::Local] {
+        let imported = find(&snapshot, origin);
+        let dir = match origin {
+            Origin::Local => store.project_dir("p").unwrap().join("index"),
+            _ => store.shared().join("index"),
+        };
+        for spec in [spec("m"), spec("n")] {
+            store
+                .ensure_index(
+                    "p",
+                    imported,
+                    &spec,
+                    8,
+                    whole_files,
+                    &[],
+                    fake_embed,
+                    |_| {},
+                )
+                .unwrap();
+        }
+        let segment =
+            |spec: &IndexSpec| dir.join(format!("{}.{}.idx", imported.pack.id(), spec.id()));
+        let (kept, stale) = (segment(&spec("m")), segment(&spec("n")));
+
+        age(&stale, 29);
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 0);
+        assert!(stale.exists() && kept.exists());
+        age(&stale, 31);
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 1, "{origin:?}");
+        assert!(!stale.exists() && kept.exists());
+
+        // A journal outlives its build by at most a day.
+        let journal = dir.join(IndexSegment::partial_name(imported.pack.id(), &spec("m")));
+        fs::write(&journal, "unfinished").unwrap();
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 0);
+        age(&journal, 2);
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 1);
+        assert!(!journal.exists());
+
+        // A wanted spec's segment stays, however old.
+        age(&kept, 400);
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 0);
+        assert!(kept.exists());
+
+        // A spec nobody wants, but a segment somebody loads, is in use: the
+        // load touches it, and only a month without a load lets it go.
+        store
+            .ensure_index(
+                "p",
+                imported,
+                &spec("n"),
+                8,
+                whole_files,
+                &[],
+                fake_embed,
+                |_| {},
+            )
+            .unwrap();
+        let in_use = segment(&spec("n"));
+        age(&in_use, 40);
+        assert!(
+            store
+                .load_index("p", imported, &spec("n"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 0, "{origin:?}");
+        assert!(in_use.exists());
+        age(&in_use, 31);
+        assert_eq!(store.collect_garbage(&wanted).unwrap(), 1, "{origin:?}");
+        assert!(!in_use.exists());
+    }
 }
 
 #[test]
@@ -1267,7 +1433,7 @@ fn kill_child() {
                     .install_global("g", pinned(""), bundle.clone())
                     .unwrap();
                 store.install_project("b", "i", pinned(""), bundle).unwrap();
-                store.collect_garbage().unwrap();
+                store.collect_garbage(&HashSet::new()).unwrap();
             }
             "index" => {
                 // One passage per call, slowly, so a kill lands mid-build

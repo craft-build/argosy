@@ -1,11 +1,12 @@
 //! Filesystem primitives: locks, durable atomic writes, and cleanup.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::Digest;
 use super::error::{Result, io_at};
@@ -162,8 +163,29 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Marks `path` as in use for the age-based sweeps: a file not modified
+/// within the day gets the current time, so however often it is read it is
+/// touched at most once a day. Best effort, as a file that cannot be touched
+/// is still used.
+pub(super) fn touch(path: &Path) {
+    let fresh = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < TEMP_MAX_AGE);
+    if fresh {
+        return;
+    }
+    let now = SystemTime::now();
+    let _ = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(now));
+}
+
 /// Deletes the files in `dir` whose name starts with a digest not in `keep`,
-/// and long-abandoned temporary files. Returns how many went.
+/// and long-abandoned temporary files. A build journal for a live pack goes
+/// once it has been abandoned for a day. Returns how many files went.
 ///
 /// A file that cannot be deleted (open elsewhere, on Windows) is left for next
 /// time.
@@ -175,8 +197,11 @@ pub(super) fn sweep(dir: &Path, keep: &HashSet<Digest>) -> Result<usize> {
         let Some(name) = name.to_str() else { continue };
         let path: PathBuf = entry.path();
         let unused = match name.split('.').next().and_then(|id| id.parse().ok()) {
+            Some(id) if name.ends_with(PARTIAL_SUFFIX) => {
+                !keep.contains(&id) || older_than(&path, TEMP_MAX_AGE)
+            }
             Some(id) => !keep.contains(&id),
-            None => name.starts_with(TEMP_PREFIX) && is_abandoned(&path),
+            None => name.starts_with(TEMP_PREFIX) && older_than(&path, TEMP_MAX_AGE),
         };
         if unused && fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -185,10 +210,54 @@ pub(super) fn sweep(dir: &Path, keep: &HashSet<Digest>) -> Result<usize> {
     Ok(removed)
 }
 
-fn is_abandoned(path: &Path) -> bool {
+/// How long an index segment built for a spec nobody has asked for since
+/// stays, so a model or chunker change does not keep a full set of vectors
+/// for good.
+pub(super) const STALE_SPEC_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Deletes the `<pack>.<spec>.idx` files in `dir` whose pack is in `live`
+/// but whose spec is not in `wanted`, once older than [`STALE_SPEC_MAX_AGE`].
+/// Returns how many went.
+///
+/// Age is all there is to go on: a spec is "in use" exactly when somebody
+/// asks for its segment, and a build or a load touches the file ([`touch`]).
+pub(super) fn sweep_stale_specs(
+    dir: &Path,
+    live: &HashSet<Digest>,
+    wanted: &HashSet<Digest>,
+) -> Result<usize> {
+    let mut removed = 0;
+    for entry in fs::read_dir(dir).map_err(io_at(dir))? {
+        let entry = entry.map_err(io_at(dir))?;
+        let path = entry.path();
+        let Some((pack, spec)) = segment_name(&entry.file_name()) else {
+            continue;
+        };
+        let stale = live.contains(&pack)
+            && !wanted.contains(&spec)
+            && older_than(&path, STALE_SPEC_MAX_AGE);
+        if stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// The file-name suffix of a build journal.
+pub(super) const PARTIAL_SUFFIX: &str = ".partial";
+
+/// The pack and spec a segment's file name names.
+fn segment_name(name: &OsStr) -> Option<(Digest, Digest)> {
+    let mut parts = name.to_str()?.split('.');
+    let pack = parts.next()?.parse().ok()?;
+    let spec = parts.next()?.parse().ok()?;
+    (parts.next() == Some("idx") && parts.next().is_none()).then_some((pack, spec))
+}
+
+fn older_than(path: &Path, max_age: Duration) -> bool {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|time| time.elapsed().ok())
-        .is_some_and(|age| age > TEMP_MAX_AGE)
+        .is_some_and(|age| age > max_age)
 }
