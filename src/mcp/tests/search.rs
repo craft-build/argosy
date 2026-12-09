@@ -27,20 +27,8 @@ fn search_k_defaults_to_eight_and_every_filter_field_maps() {
         .unwrap();
     // A fresh state so its factory reconciles an index over the new unit count.
     let mut state = McpState::new(factory(
-        rig.state
-            .session(project())
-            .unwrap()
-            .context
-            .local()
-            .root()
-            .to_path_buf(),
-        rig.state
-            .session(project())
-            .unwrap()
-            .context
-            .imported()
-            .map(|a| a.root().to_path_buf())
-            .collect(),
+        rig.local.path().to_path_buf(),
+        vec![rig.imported.path().to_path_buf()],
     ));
 
     let broad = |cwd: PathBuf| SearchParams {
@@ -389,20 +377,8 @@ fn search_rules_deduplicates_chunks_of_one_rule() {
         .unwrap();
     // A fresh state so its factory reconciles an index over the new rule.
     let mut state = McpState::new(factory(
-        rig.state
-            .session(project())
-            .unwrap()
-            .context
-            .local()
-            .root()
-            .to_path_buf(),
-        rig.state
-            .session(project())
-            .unwrap()
-            .context
-            .imported()
-            .map(|a| a.root().to_path_buf())
-            .collect(),
+        rig.local.path().to_path_buf(),
+        vec![rig.imported.path().to_path_buf()],
     ));
 
     let report = state

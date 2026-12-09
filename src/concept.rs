@@ -73,10 +73,25 @@ impl Concept {
     /// Reads and parses a concept from a file, attaching the path to errors.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).context(IoSnafu {
+        let bytes = std::fs::read(path).context(IoSnafu {
             path: path.to_path_buf(),
         })?;
-        Self::parse(&text, Some(path.to_path_buf()))
+        Self::from_bytes(&bytes, path)
+    }
+
+    /// Parses a concept from a file's bytes, attaching `path` to errors.
+    ///
+    /// `path` is only named in errors: a bundle read from a pack passes its
+    /// bundle-relative path, since there is no file to point at.
+    pub fn from_bytes(bytes: &[u8], path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            ValidationSnafu {
+                reason: format!("`{}` is not UTF-8: {source}", path.display()),
+            }
+            .build()
+        })?;
+        Self::parse(text, Some(path.to_path_buf()))
     }
 
     fn parse(input: &str, path: Option<PathBuf>) -> Result<Self> {
@@ -467,6 +482,35 @@ mod tests {
     fn missing_file_io_error_names_the_path() {
         let err = Concept::from_file("/nonexistent-dir/nope.md").unwrap_err();
         assert!(err.to_string().contains("/nonexistent-dir/nope.md"));
+    }
+
+    #[test]
+    fn from_bytes_parses_like_the_string_and_names_its_path_in_errors() {
+        let text = "---\ntype: Decision\n---\n# Body\n";
+        assert_eq!(
+            Concept::from_bytes(text.as_bytes(), "document/x.md").unwrap(),
+            Concept::from_str(text).unwrap()
+        );
+
+        let err =
+            Concept::from_bytes(b"---\n: [unclosed\n---\nbody\n", "document/x.md").unwrap_err();
+        assert!(
+            matches!(&err, Error::Yaml { path, .. } if path == Path::new("document/x.md")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn from_bytes_refuses_non_utf8_in_both_forms() {
+        let err = Concept::from_bytes(&[0xff, 0xfe, b'a'], "document/x.md").unwrap_err();
+        assert!(matches!(&err, Error::Validation { .. }), "{err}");
+        assert!(err.to_string().contains("not UTF-8"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.md");
+        std::fs::write(&path, [0xff, 0xfe, b'a']).unwrap();
+        let err = Concept::from_file(&path).unwrap_err();
+        assert!(matches!(err, Error::Validation { .. }), "{err}");
     }
 
     #[test]

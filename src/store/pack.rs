@@ -176,6 +176,12 @@ impl Pack {
         self.id
     }
 
+    /// The pack file on disk, to name in errors; the files themselves are
+    /// read through the pack.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The files in the pack, sorted by path.
     pub fn entries(&self) -> &[PackEntry] {
         &self.entries

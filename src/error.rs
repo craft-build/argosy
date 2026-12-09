@@ -135,6 +135,11 @@ pub enum Error {
     #[snafu(display("integrity check failed for `{}`: {reason}", path.display()))]
     IntegrityMismatch { path: PathBuf, reason: String },
 
+    // The store refused or could not read a pack; nothing wrong with the
+    // bundle's own content.
+    #[snafu(display("store error: {source}"))]
+    Store { source: crate::store::StoreError },
+
     #[cfg(feature = "default-index")]
     #[snafu(display("SQLite index operation failed at `{}`: {source}", path.display()))]
     Sqlite {

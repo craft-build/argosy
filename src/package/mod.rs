@@ -12,6 +12,7 @@ mod tests;
 
 pub use archive::{bundle_content_hash, package, validate_integrity};
 pub use import::{ImportReport, import_styleguide_yaml};
+pub use payload::pack_files;
 
 /// The integrity sidecar every package emits.
 pub const INTEGRITY_FILENAME: &str = "argosy-integrity.txt";
@@ -30,6 +31,7 @@ pub enum PackageFormat {
 #[derive(Debug, Clone, Default)]
 pub struct PackageOptions {
     /// Ship `.argosy/` as a precomputed index cache; off by default because it is rebuildable.
+    /// A pack holds no index; the report carries a warning instead.
     pub include_index: bool,
     /// The materialization format.
     pub format: PackageFormat,

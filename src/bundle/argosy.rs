@@ -1,18 +1,25 @@
 //! The opened bundle: structural validation and concept access.
+//!
+//! An argosy is read the same way from a directory and from a pack in the
+//! store ([`Source`]); everything here asks the source and never joins a
+//! path onto a root.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
 
 use crate::concept::{Concept, ConceptId};
 use crate::error::{Error, IoSnafu, NotAnArgosySnafu, Result};
+use crate::store::Pack;
 use snafu::ResultExt;
 
-use super::manifest::{Manifest, is_real_dir, is_safe_bundle_name, is_safe_component, scalar_str};
+use super::manifest::{Manifest, is_safe_bundle_name, is_safe_component, scalar_str};
 use super::namespace::Namespace;
+use super::source::{BundleFiles, EntryKind, Source, error_path};
 use super::validation::{Finding, Severity, ValidationReport};
-use super::walk::{WalkEntry, sorted_walk};
+use super::walk::WalkEntry;
 
 /// The requirement ID used to report an unparseable or untyped concept under
 /// a reserved namespace; `skill/` has no such requirement, so its findings
@@ -26,11 +33,14 @@ fn ns_conformance_id(ns: &str) -> Option<&'static str> {
     }
 }
 
+/// The root manifest's path, relative to the bundle root.
+const MANIFEST: &str = "argosy.md";
+
 /// A successfully opened argosy bundle. Opening implies the hard
 /// requirements hold; soft findings still require [`Argosy::validate`].
 #[derive(Debug)]
 pub struct Argosy {
-    root: PathBuf,
+    source: Source,
     manifest: Manifest,
 }
 
@@ -41,58 +51,72 @@ impl Argosy {
     /// [`Argosy::validate`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref();
+        let location = root.to_path_buf();
 
         let meta = fs::metadata(root).context(IoSnafu {
             path: root.to_path_buf(),
         })?;
         if !meta.is_dir() {
             return NotAnArgosySnafu {
-                path: root.to_path_buf(),
+                path: location,
                 reason: "not a directory".to_string(),
             }
             .fail();
         }
 
-        let manifest_path = root.join("argosy.md");
-        // Reads never follow symlinks: a symlinked root manifest could
-        // live outside the bundle, so it is refused like a missing one.
-        let manifest_meta = fs::symlink_metadata(&manifest_path);
-        if !manifest_meta
-            .as_ref()
-            .is_ok_and(|m| m.file_type().is_file())
-        {
-            let symlinked = manifest_meta
-                .as_ref()
-                .is_ok_and(|m| m.file_type().is_symlink());
-            return NotAnArgosySnafu {
-                path: root.to_path_buf(),
-                reason: if symlinked {
-                    "root `argosy.md` is a symlink; bundle content must live inside the \
-                     bundle (STR-2)"
-                        .to_string()
-                } else {
-                    "no `argosy.md` manifest at the bundle root (STR-2)".to_string()
-                },
-            }
-            .fail();
-        }
-
-        let concept = Concept::from_file(&manifest_path)?;
+        let source = Source::directory(root);
         let not_a_manifest = |reason: &str| {
             NotAnArgosySnafu {
-                path: root.to_path_buf(),
+                path: location.clone(),
                 reason: reason.to_string(),
             }
             .fail()
         };
+        // Reads never follow symlinks: a symlinked root manifest could
+        // live outside the bundle, so it is refused like a missing one.
+        let kind = source.kind(Path::new(MANIFEST));
+        match kind {
+            Some(EntryKind::File) => {}
+            Some(EntryKind::Symlink) => {
+                return not_a_manifest(
+                    "root `argosy.md` is a symlink; bundle content must live inside the \
+                     bundle (STR-2)",
+                );
+            }
+            _ => return not_a_manifest("no `argosy.md` manifest at the bundle root (STR-2)"),
+        }
+        Self::from_source(source, location)
+    }
+
+    /// Opens the bundle whose files `pack` holds.
+    ///
+    /// Same hard failures as [`Argosy::open`]; the path in a `NotAnArgosy`
+    /// error is the pack file.
+    pub fn from_pack(pack: Pack) -> Result<Self> {
+        let location = pack.path().to_path_buf();
+        Self::from_source(Source::Pack(pack), location)
+    }
+
+    fn from_source(source: Source, location: PathBuf) -> Result<Self> {
+        let not_a_manifest = |reason: String| {
+            NotAnArgosySnafu {
+                path: location.clone(),
+                reason,
+            }
+            .fail()
+        };
+        let Some(bytes) = source.read(Path::new(MANIFEST))? else {
+            return not_a_manifest("no `argosy.md` manifest at the bundle root (STR-2)".into());
+        };
+        let concept = Concept::from_bytes(&bytes, MANIFEST)?;
         if concept.frontmatter().is_empty() {
-            return not_a_manifest("root `argosy.md` has no frontmatter (STR-4)");
+            return not_a_manifest("root `argosy.md` has no frontmatter (STR-4)".into());
         }
         if !concept
             .concept_type()
             .is_some_and(|t| t.trim() == Manifest::TYPE)
         {
-            return not_a_manifest(&format!(
+            return not_a_manifest(format!(
                 "root `argosy.md` has type {:?}, expected {:?} (STR-5)",
                 concept.concept_type().unwrap_or("<none>"),
                 Manifest::TYPE,
@@ -103,15 +127,12 @@ impl Argosy {
         // "not an argosy" by one variant; they still surface via `validate()`.
         let manifest = Manifest::parse(&concept).map_err(|e| {
             NotAnArgosySnafu {
-                path: root.to_path_buf(),
+                path: location,
                 reason: e.to_string(),
             }
             .build()
         })?;
-        Ok(Self {
-            root: root.to_path_buf(),
-            manifest,
-        })
+        Ok(Self { source, manifest })
     }
 
     /// Validates the bundle rooted at `path`.
@@ -119,22 +140,33 @@ impl Argosy {
     /// Works on any directory — even one [`Argosy::open`] would refuse — and
     /// never rejects an argosy over a declared version.
     pub fn validate(path: impl AsRef<Path>) -> ValidationReport {
-        let root = path.as_ref();
+        Self::validate_files(&Source::directory(path.as_ref()))
+    }
+
+    /// Validates the bundle held in `pack`, as [`Argosy::validate`] does a
+    /// directory: it works on a pack [`Argosy::from_pack`] would refuse.
+    pub fn validate_pack(pack: &Pack) -> ValidationReport {
+        Self::validate_files(pack)
+    }
+
+    fn validate_files(files: &impl BundleFiles) -> ValidationReport {
         let mut report = ValidationReport::default();
 
-        let walk = sorted_walk(root, Path::new(""));
+        let walk = files.walk(Path::new(""));
         let (unreadable, entries) = (walk.unreadable, walk.entries);
         // An unreadable root ends validation outright; deeper unreadable
         // directories become targeted errors and the other checks still run.
         if let Some((_, e)) = unreadable.iter().find(|(p, _)| p.as_os_str().is_empty()) {
+            // Only a directory can be unreadable; a pack has no directories to fail.
+            let root = files.root().map_or_else(
+                || "<pack>".to_string(),
+                |root| format!("`{}`", root.display()),
+            );
             report.push(Finding::new(
                 Severity::Error,
                 Some("STR-1"),
                 None,
-                format!(
-                    "bundle root `{}` is not a readable directory: {e}",
-                    root.display()
-                ),
+                format!("bundle root {root} is not a readable directory: {e}"),
             ));
             return report;
         }
@@ -147,27 +179,31 @@ impl Argosy {
             ));
         }
 
-        Self::validate_manifest(root, &entries, &mut report);
+        Self::validate_manifest(files, &entries, &mut report);
         Self::validate_namespaces(&entries, &mut report);
-        Self::validate_concepts(root, &entries, &mut report);
+        Self::validate_concepts(files, &entries, &mut report);
         // Namespace contracts; unreadable directories are already reported above.
-        for finding in crate::skill::validate(root) {
+        for finding in crate::skill::validate(files) {
             report.push(finding);
         }
-        for finding in crate::styleguide::validate(root) {
+        for finding in crate::styleguide::validate(files) {
             report.push(finding);
         }
         report
     }
 
     /// Root manifest checks plus `SHOULD` fields as warnings.
-    fn validate_manifest(root: &Path, entries: &[WalkEntry], report: &mut ValidationReport) {
+    fn validate_manifest(
+        files: &impl BundleFiles,
+        entries: &[WalkEntry],
+        report: &mut ValidationReport,
+    ) {
         // `argosy.md` below the root is forbidden, whatever it contains.
         for entry in entries
             .iter()
-            .filter(|e| !e.is_dir && e.rel.file_name() == Some(std::ffi::OsStr::new("argosy.md")))
+            .filter(|e| !e.is_dir && e.rel.file_name() == Some(std::ffi::OsStr::new(MANIFEST)))
         {
-            if entry.rel != Path::new("argosy.md") {
+            if entry.rel != Path::new(MANIFEST) {
                 report.push(Finding::new(
                     Severity::Error,
                     Some("STR-3"),
@@ -178,7 +214,7 @@ impl Argosy {
             }
         }
 
-        let manifest_rel = PathBuf::from("argosy.md");
+        let manifest_rel = PathBuf::from(MANIFEST);
         let present = entries.iter().any(|e| !e.is_dir && e.rel == manifest_rel);
         if !present {
             report.push(Finding::new(
@@ -203,17 +239,37 @@ impl Argosy {
             return;
         }
 
-        let concept = match Concept::from_file(root.join(&manifest_rel)) {
-            Ok(concept) => concept,
+        let concept = match files.read(&manifest_rel) {
             Err(e) => {
                 report.push(Finding::new(
                     Severity::Error,
                     Some("STR-4"),
                     Some(manifest_rel),
-                    format!("root `argosy.md` failed to parse as a concept: {e}"),
+                    format!("root `argosy.md` could not be read: {e}"),
                 ));
                 return;
             }
+            Ok(None) => {
+                report.push(Finding::new(
+                    Severity::Error,
+                    Some("STR-4"),
+                    Some(manifest_rel),
+                    "root `argosy.md` could not be read",
+                ));
+                return;
+            }
+            Ok(Some(bytes)) => match Concept::from_bytes(&bytes, &manifest_rel) {
+                Ok(concept) => concept,
+                Err(e) => {
+                    report.push(Finding::new(
+                        Severity::Error,
+                        Some("STR-4"),
+                        Some(manifest_rel),
+                        format!("root `argosy.md` failed to parse as a concept: {e}"),
+                    ));
+                    return;
+                }
+            },
         };
 
         if concept.frontmatter().is_empty() {
@@ -362,7 +418,11 @@ impl Argosy {
     /// Generic OKF concept conformance (`type` present) for `.md` files under
     /// the reserved namespaces, skipping listing/history files and nested
     /// `argosy.md`.
-    fn validate_concepts(root: &Path, entries: &[WalkEntry], report: &mut ValidationReport) {
+    fn validate_concepts(
+        files: &impl BundleFiles,
+        entries: &[WalkEntry],
+        report: &mut ValidationReport,
+    ) {
         for entry in entries {
             if entry.is_dir || entry.rel.extension() != Some(std::ffi::OsStr::new("md")) {
                 continue;
@@ -375,7 +435,7 @@ impl Argosy {
                 continue;
             }
             let name = entry.rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if Namespace::is_listing_file(name) || name == "argosy.md" {
+            if Namespace::is_listing_file(name) || name == MANIFEST {
                 continue;
             }
             let id = ns_conformance_id(&ns);
@@ -391,13 +451,18 @@ impl Argosy {
                 ));
                 continue;
             }
-            match Concept::from_file(root.join(&entry.rel)) {
+            match files
+                .read(&entry.rel)
+                .and_then(|bytes| read_required(files, &entry.rel, bytes))
+                .and_then(|bytes| Concept::from_bytes(&bytes, &entry.rel))
+            {
                 Err(e) => report.push(Finding::new(
                     Severity::Error,
                     id,
                     Some(entry.rel.clone()),
                     format!("concept failed to parse: {e}"),
                 )),
+
                 Ok(concept) if !concept.is_okf_conformant() => report.push(Finding::new(
                     Severity::Error,
                     id,
@@ -409,9 +474,11 @@ impl Argosy {
         }
     }
 
-    /// The bundle root this handle was opened from.
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// The bundle root this handle was opened from, when it reads a
+    /// directory; `None` for a bundle held in a pack. Reading goes through
+    /// [`Argosy::read`], never through this.
+    pub fn root(&self) -> Option<&Path> {
+        self.source.root()
     }
 
     /// The parsed root manifest.
@@ -419,17 +486,31 @@ impl Argosy {
         &self.manifest
     }
 
-    /// The directory of `namespace`, if it exists; only real directories
-    /// count, since a symlinked namespace would let reads escape the root
-    /// and unsafe names are refused, not joined.
-    pub fn namespace_dir(&self, namespace: &Namespace) -> Option<PathBuf> {
+    /// The bundle's files, for the crate's other readers.
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The content of the regular file at `rel`, a bundle-relative path:
+    /// `None` unless a plain file sits there, reached through no symlink.
+    pub fn read(&self, rel: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+        self.source.read(rel.as_ref())
+    }
+
+    /// True iff a plain file sits at `rel`, reached through no symlink.
+    pub fn is_file(&self, rel: impl AsRef<Path>) -> bool {
+        self.source.kind(rel.as_ref()) == Some(EntryKind::File)
+    }
+
+    /// True iff `namespace` is present as a real directory: for a pack,
+    /// iff any file lives under it. Unsafe custom names are refused, not joined.
+    pub fn has_namespace(&self, namespace: &Namespace) -> bool {
         if let Namespace::Custom(name) = namespace
             && !is_safe_component(name)
         {
-            return None;
+            return false;
         }
-        let dir = self.root.join(namespace.as_dir_name());
-        is_real_dir(&dir).then_some(dir)
+        self.source.kind(Path::new(namespace.as_dir_name())) == Some(EntryKind::Dir)
     }
 
     /// All namespaces actually present: reserved first (in [`Namespace::RESERVED`]
@@ -437,19 +518,20 @@ impl Argosy {
     pub fn namespaces_present(&self) -> Vec<Namespace> {
         let mut present: Vec<Namespace> = Namespace::RESERVED
             .iter()
-            .filter(|name| is_real_dir(&self.root.join(name)))
+            .filter(|name| self.source.kind(Path::new(name)) == Some(EntryKind::Dir))
             .map(|name| Namespace::from_dir_name(name))
             .collect();
 
         // A read error only loses the custom list; the reserved ones still stand.
-        let mut custom: Vec<String> = fs::read_dir(&self.root)
-            .map(|rd| {
-                rd.filter_map(|entry| entry.ok())
-                    .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|name| {
-                        name != ".argosy" && !Namespace::RESERVED.contains(&name.as_str())
-                    })
+        let mut custom: Vec<String> = self
+            .source
+            .read_dir(Path::new(""))
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .filter(|(_, kind)| *kind == EntryKind::Dir)
+                    .filter_map(|(name, _)| name.into_string().ok())
+                    .filter(|name| !Namespace::RESERVED.contains(&name.as_str()))
                     .collect()
             })
             .unwrap_or_default();
@@ -462,24 +544,21 @@ impl Argosy {
     /// [`ConceptId`], excluding OKF listing/history files and `.argosy/`;
     /// an absent namespace yields an empty vec.
     pub fn concepts(&self, namespace: &Namespace) -> Result<Vec<(ConceptId, Concept)>> {
-        let Some(dir) = self.namespace_dir(namespace) else {
+        if !self.has_namespace(namespace) {
             return Ok(Vec::new());
-        };
+        }
         let rel = Path::new(namespace.as_dir_name());
-        let walk = sorted_walk(&self.root, rel);
+        let walk = self.source.walk(rel);
         // Any read failure under this namespace is a hard error for listing.
         if let Some((path, source)) = walk.unreadable.into_iter().next() {
-            let path = if path.as_os_str().is_empty() {
-                dir
-            } else {
-                self.root.join(path)
-            };
-            return Err(Error::Io { path, source });
+            return Err(Error::Io {
+                path: error_path(&self.source, &path),
+                source,
+            });
         }
-        let entries = walk.entries;
 
         let mut out = Vec::new();
-        for entry in entries.iter().filter(|e| {
+        for entry in walk.entries.iter().filter(|e| {
             !e.is_dir && !e.is_symlink && e.rel.extension() == Some(std::ffi::OsStr::new("md"))
         }) {
             let name = entry.rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -487,10 +566,21 @@ impl Argosy {
                 continue;
             }
             let id = ConceptId::try_from(entry.rel.as_path())?;
-            let concept = Concept::from_file(self.root.join(&entry.rel))?;
+            let bytes = self.source.read(&entry.rel)?;
+            let concept =
+                Concept::from_bytes(&read_required(&self.source, &entry.rel, bytes)?, &entry.rel)?;
             out.push((id, concept));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
+}
+
+/// The bytes of a file the walk listed, which therefore exists; a pack that
+/// cannot produce them is damaged.
+fn read_required(files: &impl BundleFiles, rel: &Path, bytes: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    bytes.ok_or_else(|| Error::Io {
+        path: error_path(files, rel),
+        source: io::ErrorKind::NotFound.into(),
+    })
 }

@@ -609,11 +609,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
 
     /// True iff a concept file already exists at `id`.
     fn existed(&self, id: &ConceptId) -> bool {
-        self.context
-            .local()
-            .root()
-            .join(id.to_relative_path())
-            .is_file()
+        self.context.local().is_file(id.to_relative_path())
     }
 
     /// Promotes a memory concept to a curated target and reconciles the index.
@@ -660,9 +656,13 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
     ) -> WriteReport {
         let index_result = self.reindex();
         // The file's real size, not the input's — the library may transform the concept.
-        let bytes = std::fs::metadata(self.context.local().root().join(id.to_relative_path()))
+        let bytes = self
+            .context
+            .local()
+            .read(id.to_relative_path())
             .ok()
-            .map(|m| m.len());
+            .flatten()
+            .map(|content| content.len() as u64);
         WriteReport {
             action,
             uri: format!("argosy://{}/{path}", self.context.local().manifest().name()),
@@ -756,23 +756,15 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                 name: name.to_string(),
             });
         };
-        let (root, writable) = match argosy_ref {
-            crate::context::ArgosyRef::Local(local) => (local.root().to_path_buf(), true),
-            crate::context::ArgosyRef::Imported(argosy) => (argosy.root().to_path_buf(), false),
-        };
-        let path = root.join("index.md");
+        let writable = matches!(argosy_ref, crate::context::ArgosyRef::Local(_));
         // Like the walk, reads never follow symlinks: a symlinked root index.md is invisible.
-        let meta = std::fs::symlink_metadata(&path);
-        let is_file = meta.as_ref().is_ok_and(|m| m.is_file());
-        let is_symlink = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
-        if !is_file || is_symlink {
+        let Some(bytes) = argosy_ref.argosy().read("index.md")? else {
             return Err(Error::ConceptNotFound {
                 id: format!("{name}/index").parse()?,
             });
-        }
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
+        };
+        let text = String::from_utf8(bytes).map_err(|source| Error::Validation {
+            reason: format!("`{name}/index.md` is not UTF-8: {source}"),
         })?;
         Ok(ResourceBody {
             uri: uri.to_string(),
@@ -806,14 +798,7 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             let index_path = self
                 .context
                 .argosy_named(&info.name)
-                .map(|r| match r {
-                    crate::context::ArgosyRef::Local(l) => l.root().join("index.md"),
-                    crate::context::ArgosyRef::Imported(a) => a.root().join("index.md"),
-                })
-                .is_some_and(|p| {
-                    std::fs::symlink_metadata(&p)
-                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-                });
+                .is_some_and(|r| r.argosy().is_file("index.md"));
             if index_path {
                 resources.push(ResourceDescriptor {
                     uri: format!("argosy://{}{ARGOSY_INDEX_SUFFIX}", info.name),

@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use crate::bundle::{Argosy, Finding, Namespace, Severity, is_real_dir, sorted_walk};
+use crate::bundle::{Argosy, BundleFiles, EntryKind, Finding, Namespace, Severity, error_path};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{Error, Result};
 
@@ -31,17 +31,16 @@ impl StyleguideRule {
     /// namespace yields an empty vec, but unreadable directories are hard
     /// errors.
     pub fn list(argosy: &Argosy) -> Result<Vec<StyleguideRule>> {
-        let Some(dir) = argosy.namespace_dir(&Namespace::Styleguide) else {
+        if !argosy.has_namespace(&Namespace::Styleguide) {
             return Ok(Vec::new());
-        };
-        let walk = sorted_walk(argosy.root(), Path::new("styleguide"));
-        if let Some((path, source)) = walk.unreadable.into_iter().next() {
-            let path = if path.as_os_str().is_empty() {
-                dir
-            } else {
-                argosy.root().join(path)
-            };
-            return Err(Error::Io { path, source });
+        }
+        let files = argosy.source();
+        let walk = files.walk(Path::new("styleguide"));
+        if let Some((path, error)) = walk.unreadable.into_iter().next() {
+            return Err(Error::Io {
+                path: error_path(files, &path),
+                source: error,
+            });
         }
         let mut rules = walk
             .entries
@@ -55,7 +54,7 @@ impl StyleguideRule {
                     )
             })
             .filter_map(|e| {
-                let concept = Concept::from_file(argosy.root().join(&e.rel)).ok()?;
+                let concept = parse(files, &e.rel)?;
                 if !Self::satisfies_hard_contract(&concept) {
                     return None;
                 }
@@ -207,18 +206,24 @@ fn is_any_heading(line: &str) -> bool {
     hashes > 0 && (line.len() == hashes || line.as_bytes()[hashes] == b' ')
 }
 
-/// Validates the `styleguide/` namespace contract of the bundle at `root`.
+/// The concept at `rel`, or `None` if it cannot be read or parsed.
+fn parse(files: &impl BundleFiles, rel: &Path) -> Option<Concept> {
+    let bytes = files.read(rel).ok()?;
+    Concept::from_bytes(&bytes?, rel).ok()
+}
+
+/// Validates the `styleguide/` namespace contract of the bundle in `files`.
 ///
 /// Unparseable and untyped concepts are the generic pass's findings;
 /// unreadable directories are the structural layer's.
-pub(crate) fn validate(root: &Path) -> Vec<Finding> {
-    let ns_dir = root.join("styleguide");
+pub(crate) fn validate(files: &impl BundleFiles) -> Vec<Finding> {
+    let ns_dir = Path::new("styleguide");
     // Only a real directory counts: a symlinked namespace must read as
     // absent, or validation would report on files outside the bundle.
-    if !is_real_dir(&ns_dir) {
+    if files.kind(ns_dir) != Some(EntryKind::Dir) {
         return Vec::new();
     }
-    let walk = sorted_walk(root, Path::new("styleguide"));
+    let walk = files.walk(ns_dir);
     let mut findings = Vec::new();
     for entry in &walk.entries {
         if entry.is_dir || entry.rel.extension() != Some(OsStr::new("md")) {
@@ -233,7 +238,7 @@ pub(crate) fn validate(root: &Path) -> Vec<Finding> {
         if Namespace::is_listing_file(name) {
             continue;
         }
-        let Ok(concept) = Concept::from_file(root.join(&entry.rel)) else {
+        let Some(concept) = parse(files, &entry.rel) else {
             continue;
         };
         // An untyped concept is wholly the generic pass's finding;
@@ -322,7 +327,7 @@ impl Argosy {
     /// Validates only the `styleguide/` namespace, not the full
     /// [`Argosy::validate`] report.
     pub fn validate_styleguide(&self) -> Vec<Finding> {
-        validate(self.root())
+        validate(self.source())
     }
 }
 
@@ -332,6 +337,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::bundle::Source;
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -507,7 +513,7 @@ mod tests {
 
     #[test]
     fn stg2_rule_with_wrong_type_is_an_error() {
-        let findings = validate(&fixture("rule-wrong-type"));
+        let findings = validate(&Source::directory(fixture("rule-wrong-type")));
         assert_eq!(error_ids(&findings), vec![Some("STG-2")]);
         // The wrongly-typed concept never becomes a listed rule.
         let argosy = Argosy::open(fixture("rule-wrong-type")).unwrap();
@@ -517,7 +523,7 @@ mod tests {
     #[test]
     fn stg1_untyped_rule_is_the_generic_passes_job_not_stg2s() {
         // The composed report must not double up.
-        assert!(validate(&fixture("rule-untyped")).is_empty());
+        assert!(validate(&Source::directory(fixture("rule-untyped"))).is_empty());
         let report = Argosy::validate(fixture("rule-untyped"));
         let ids: Vec<_> = report.errors().map(|f| f.id).collect();
         assert_eq!(ids, vec![Some("STG-1")]);
@@ -525,13 +531,13 @@ mod tests {
 
     #[test]
     fn stg3_rule_requires_description() {
-        let findings = validate(&fixture("rule-missing-description"));
+        let findings = validate(&Source::directory(fixture("rule-missing-description")));
         assert_eq!(error_ids(&findings), vec![Some("STG-3")]);
     }
 
     #[test]
     fn stg4_unfaceted_rule_warns_but_is_not_an_error() {
-        let findings = validate(&fixture("rule-unfaceted"));
+        let findings = validate(&Source::directory(fixture("rule-unfaceted")));
         assert!(error_ids(&findings).is_empty());
         let warnings: Vec<_> = findings
             .iter()
@@ -543,7 +549,7 @@ mod tests {
 
     #[test]
     fn stg9_unknown_priority_is_a_warning() {
-        let findings = validate(&fixture("rule-bad-check-fields"));
+        let findings = validate(&Source::directory(fixture("rule-bad-check-fields")));
         assert!(error_ids(&findings).is_empty());
         let warning = findings
             .iter()
@@ -557,7 +563,7 @@ mod tests {
     #[cfg(feature = "code-tools")]
     #[test]
     fn stg10_invalid_pattern_regex_is_a_warning() {
-        let findings = validate(&fixture("rule-bad-check-fields"));
+        let findings = validate(&Source::directory(fixture("rule-bad-check-fields")));
         assert!(error_ids(&findings).is_empty());
         assert!(
             findings
@@ -587,7 +593,7 @@ mod tests {
              priority: warn\npattern: \"\\\\bTODO\\\\b\"\n---\nbody\n",
         )
         .unwrap();
-        assert!(validate(root).is_empty());
+        assert!(validate(&Source::directory(root)).is_empty());
     }
 
     #[test]
@@ -606,7 +612,7 @@ mod tests {
             "---\ntype: \"\"\ndescription: d\n---\nbody\n",
         )
         .unwrap();
-        assert_eq!(validate(root), vec![]);
+        assert_eq!(validate(&Source::directory(root)), vec![]);
         let report = Argosy::validate(root);
         let errors: Vec<_> = report.errors().collect();
         assert_eq!(errors.len(), 1);
@@ -681,7 +687,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(outside.path(), bundle.path().join("styleguide")).unwrap();
 
-        assert!(validate(bundle.path()).is_empty());
+        assert!(validate(&Source::directory(bundle.path())).is_empty());
         // The structural layer owns the symlinked-namespace finding (STR-7).
         let report = Argosy::validate(bundle.path());
         let ids: Vec<_> = report.errors().map(|f| f.id).collect();

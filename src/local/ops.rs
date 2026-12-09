@@ -24,7 +24,11 @@ impl LocalArgosy {
     ///
     /// Same hard-failure semantics as [`Argosy::open`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self(Argosy::open(path)?))
+        let root = path.as_ref();
+        Ok(Self {
+            argosy: Argosy::open(root)?,
+            root: root.to_path_buf(),
+        })
     }
 
     /// Creates a new, empty argosy at `path` — the root `argosy.md` manifest (version
@@ -130,10 +134,10 @@ impl LocalArgosy {
             !Namespace::RESERVED_FILENAMES.contains(&name),
             ReservedFilenameSnafu
         );
-        let path = self.0.root().join(&rel);
+        let path = self.root.join(&rel);
         // Defensive: never trust a joined path, even one the ConceptId parser vouches for.
         ensure!(
-            path.starts_with(self.0.root().join(namespace.as_dir_name())),
+            path.starts_with(self.root.join(namespace.as_dir_name())),
             ValidationSnafu {
                 reason: format!(
                     "concept id `{id}` resolved outside the `{}/` namespace directory",
@@ -205,7 +209,7 @@ impl LocalArgosy {
         }
         fs::remove_file(&path).context(IoSnafu { path: path.clone() })?;
 
-        let ns_root = self.0.root().join(namespace.as_dir_name());
+        let ns_root = self.root.join(namespace.as_dir_name());
         let mut dir = path.parent();
         while let Some(d) = dir {
             if d == ns_root || !d.starts_with(&ns_root) {
@@ -278,11 +282,11 @@ impl LocalArgosy {
                 reason: format!("promotion source `{source}` must name a concept under `memory/`")
             }
         );
-        let source_path = self.0.root().join(&source_rel);
-        if !source_path.is_file() {
+        let source_path = self.root.join(&source_rel);
+        let Some(source_bytes) = self.read(&source_rel)? else {
             return ConceptNotFoundSnafu { id: source.clone() }.fail();
-        }
-        let source_concept = Concept::from_file(&source_path)?;
+        };
+        let source_concept = Concept::from_bytes(&source_bytes, &source_path)?;
 
         let (target_ns, description) = match target {
             PromotionTarget::Document => (

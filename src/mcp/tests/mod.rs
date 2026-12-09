@@ -52,8 +52,8 @@ fn import_fixture() -> TempDir {
 }
 
 struct Rig {
-    _local: TempDir,
-    _imported: TempDir,
+    local: TempDir,
+    imported: TempDir,
     state: McpState<MockEmbedder, MemStore>,
 }
 
@@ -91,8 +91,8 @@ fn rig_with_trust(trust: crate::trust::TrustPolicy) -> Rig {
         trust,
     ));
     Rig {
-        _local: local,
-        _imported: imported,
+        local,
+        imported,
         state,
     }
 }
