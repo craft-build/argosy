@@ -21,6 +21,8 @@
 //!   overwritten.
 //! - An **index segment** ([`IndexSegment`]) holds passages and vectors. It is
 //!   derived: a missing, damaged, or unknown one is rebuilt from its pack.
+//!   A build in progress keeps its finished batches in a `<pack>.<spec>.partial`
+//!   journal beside the segment, so a killed build resumes.
 //!
 //! Both are immutable and named by what they contain. The only mutable state
 //! is each scope's [`Manifest`], replaced by an atomic rename, which is the
@@ -35,13 +37,14 @@ mod digest;
 mod error;
 mod files;
 mod index;
+mod journal;
 mod manifest;
 mod pack;
 mod retention;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -54,6 +57,8 @@ pub use pack::{Pack, PackDiff, PackEntry, PackFile};
 
 use error::io_at;
 use files::FileLock;
+use index::Record;
+use journal::Journal;
 use retention::keep;
 
 /// What a local edit requires of the file it replaces, so two sessions editing
@@ -141,6 +146,15 @@ pub struct Commit<T> {
     pub applied: Vec<String>,
     /// What the closure returned.
     pub value: T,
+}
+
+/// How far an index build is, for whoever is waiting on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildProgress {
+    /// Distinct texts embedded so far.
+    pub done: usize,
+    /// Distinct texts the build needs.
+    pub total: usize,
 }
 
 /// Everything one project can see, at one moment.
@@ -491,18 +505,25 @@ impl Store {
     /// Loads `bundle`'s index segment, building it if needed.
     ///
     /// Any process may call this, for shared bundles too: it writes derived
-    /// data only and cannot change content. `embed` is called once, with each
-    /// distinct text not found in `reuse`, and not at all if there are none.
+    /// data only and cannot change content. Vectors come first from `reuse`,
+    /// then from `embed`, called once per batch of at most `batch` distinct
+    /// texts. Each batch is saved before the next starts, so a killed build
+    /// resumes without embedding anything twice. `progress` hears after each
+    /// batch. A lexical-only spec calls neither: there is nothing to embed.
+    ///
     /// Processes that need the same area built take turns, so each vector is
     /// computed once; searches and commits do not wait for them.
+    #[allow(clippy::too_many_arguments)] // Each is a separate input to the build.
     pub fn ensure_index<E>(
         &self,
         slug: &str,
         bundle: &Bundle,
         spec: &IndexSpec,
+        batch: usize,
         passages: impl FnOnce(&Pack) -> std::result::Result<Vec<PassageInput>, E>,
         reuse: &[&IndexSegment],
-        embed: impl FnOnce(&[&str]) -> std::result::Result<Vec<Vec<f32>>, E>,
+        embed: impl FnMut(&[&str]) -> std::result::Result<Vec<Vec<f32>>, E>,
+        progress: impl FnMut(BuildProgress),
     ) -> std::result::Result<IndexSegment, E>
     where
         E: From<StoreError>,
@@ -516,8 +537,129 @@ impl Store {
             return Ok(segment);
         }
         let inputs = passages(&bundle.pack)?;
-        let segment = IndexSegment::build(&bundle.pack, spec, inputs, reuse, embed)?;
+        let journal_path = dir.join(IndexSegment::partial_name(bundle.pack.id(), spec));
+        let (segment, journal) = match spec.mode {
+            IndexMode::LexicalOnly => (
+                IndexSegment::assemble(&bundle.pack, spec, 0, inputs, &HashMap::new())?,
+                None,
+            ),
+            IndexMode::Vectors => embed_all(
+                &bundle.pack,
+                spec,
+                inputs,
+                reuse,
+                batch,
+                &journal_path,
+                embed,
+                progress,
+            )?,
+        };
         segment.write(&dir)?;
+        // The segment is in place; only now may its batches go.
+        if journal.is_some() {
+            let _ = fs::remove_file(&journal_path);
+        }
         Ok(segment)
     }
+}
+
+/// Embeds what nothing lends, a batch at a time, saving each batch to
+/// `journal_path` before the next. Returns the finished segment and the
+/// open journal: the caller removes the journal once the segment is in
+/// place, and not before.
+#[allow(clippy::too_many_arguments)]
+fn embed_all<E>(
+    pack: &Pack,
+    spec: &IndexSpec,
+    inputs: Vec<PassageInput>,
+    reuse: &[&IndexSegment],
+    batch: usize,
+    journal_path: &Path,
+    mut embed: impl FnMut(&[&str]) -> std::result::Result<Vec<Vec<f32>>, E>,
+    mut progress: impl FnMut(BuildProgress),
+) -> std::result::Result<(IndexSegment, Option<Journal>), E>
+where
+    E: From<StoreError>,
+{
+    let invalid = |reason: String| E::from(StoreError::InvalidIndex { reason });
+    let mut known: HashMap<Digest, Vec<f32>> = HashMap::new();
+    let mut width: Option<u32> = None;
+    IndexSegment::lend(reuse, spec, &mut width, &mut known);
+    let mut journal: Option<Journal> = None;
+    match Journal::resume(journal_path)? {
+        Some((resumed, records)) if width.is_none_or(|width| width == resumed.width) => {
+            width = Some(resumed.width);
+            known.extend(records);
+            journal = Some(resumed);
+        }
+        _ => {}
+    }
+    // Nothing has been embedded yet, so whatever fixed the width so far is
+    // only what earlier runs saw: the first batch confirms it, or the build
+    // starts over without those vectors.
+    let mut provisional = width.is_some();
+
+    let mut missing = IndexSegment::missing(&inputs, &known);
+    let (mut total, mut next) = (missing.len(), 0);
+    let mut done;
+    while next < missing.len() {
+        let end = (next + batch.max(1)).min(missing.len());
+        let texts: Vec<&str> = missing[next..end].iter().map(|(_, text)| *text).collect();
+        let vectors = embed(&texts)?;
+        let learned = vectors.first().map_or(0, Vec::len);
+        if vectors.len() != texts.len()
+            || vectors
+                .iter()
+                .any(|v| v.len() != learned || !v.iter().all(|x| x.is_finite()))
+        {
+            return Err(invalid(format!(
+                "expected {} finite vectors of one width from `{}`",
+                texts.len(),
+                spec.model()
+            )));
+        }
+        let mut restart = false;
+        if width.is_none() || provisional {
+            if learned == 0 {
+                return Err(invalid(format!("`{}` returned no vectors", spec.model())));
+            }
+            if provisional && width != Some(learned as u32) {
+                // Lent vectors and the journal were written for a model of
+                // another width: none of them are this one's.
+                drop(journal.take());
+                known.clear();
+                width = Some(learned as u32);
+                IndexSegment::lend(reuse, spec, &mut width, &mut known);
+                restart = true;
+            }
+            width = Some(learned as u32);
+            provisional = false;
+        } else if width != Some(learned as u32) {
+            let width = width.unwrap_or(0);
+            return Err(invalid(format!(
+                "`{}` gave {learned}-wide vectors where {width} were expected",
+                spec.model()
+            )));
+        }
+        let records: Vec<Record> = missing[next..end]
+            .iter()
+            .zip(vectors)
+            .map(|((hash, _), vector)| (*hash, vector))
+            .collect();
+        let journal = match &mut journal {
+            Some(journal) => journal,
+            None => journal.insert(Journal::start(journal_path, width.unwrap_or(0))?),
+        };
+        journal.append(&records)?;
+        known.extend(records);
+        if restart {
+            missing = IndexSegment::missing(&inputs, &known);
+            (next, done, total) = (0, 0, missing.len());
+        } else {
+            (next, done) = (end, end);
+        }
+        progress(BuildProgress { done, total });
+    }
+    let segment = IndexSegment::assemble(pack, spec, width.unwrap_or(0), inputs, &known)?;
+    Ok((segment, journal))
 }
