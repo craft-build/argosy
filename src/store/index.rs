@@ -154,7 +154,7 @@ impl IndexSegment {
     /// Where a build of this pack under this spec keeps its finished batches
     /// until the segment is written.
     pub(super) fn partial_name(pack: Digest, spec: &IndexSpec) -> String {
-        format!("{pack}.{}.partial", spec.id())
+        format!("{pack}.{}{}", spec.id(), super::files::PARTIAL_SUFFIX)
     }
 }
 
@@ -288,6 +288,9 @@ impl IndexSegment {
     /// `None` when there is no usable segment; only I/O trouble is an error.
     /// `width`, when given, is the width the caller needs: a segment of another
     /// width counts as absent.
+    ///
+    /// A segment that is used counts as fresh for [`files::touch`], so a spec
+    /// in use is never swept as forgotten.
     pub(super) fn load(
         dir: &Path,
         pack: &Pack,
@@ -300,9 +303,13 @@ impl IndexSegment {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_at(&path)(error)),
         };
-        Ok(Self::decode(&bytes, pack, spec, width)
+        let segment = Self::decode(&bytes, pack, spec, width)
             .ok()
-            .filter(|segment| segment.fits(pack)))
+            .filter(|segment| segment.fits(pack));
+        if segment.is_some() {
+            files::touch(&path);
+        }
+        Ok(segment)
     }
 
     fn decode(
