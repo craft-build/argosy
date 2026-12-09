@@ -10,6 +10,9 @@ use std::{env, thread};
 use super::retention::{KEPT_DAYS, KEPT_PREVIOUS, keep};
 use super::*;
 
+#[cfg(feature = "default-index")]
+mod search;
+
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
 
@@ -81,6 +84,7 @@ fn whole_files(pack: &Pack) -> Result<Vec<PassageInput>> {
                 heading_path: String::new(),
                 embed_text: String::from_utf8(file.bytes).unwrap(),
                 path: file.path,
+                fields: ConceptFields::default(),
             })
         })
         .collect()
@@ -1465,6 +1469,235 @@ fn a_project_writes_while_shared_content_is_locked() {
         Ok((true, 2)),
         "a local write waited for the pull lock"
     );
+}
+
+fn fields(concept_type: &str, tags: &[&str]) -> ConceptFields {
+    ConceptFields {
+        concept_type: Some(concept_type.to_string()),
+        description: Some("d".to_string()),
+        tags: tags.iter().map(|tag| tag.to_string()).collect(),
+        language: Some("rust".to_string()),
+        category: None,
+        verified: Some("true".to_string()),
+    }
+}
+
+/// Two passages of `document/a.md`, one of `document/b.md`, each carrying its
+/// file's fields.
+fn rich_passages(pack: &Pack) -> Result<Vec<PassageInput>> {
+    let text = |path: &str| String::from_utf8(pack.read(path).unwrap()).unwrap();
+    let passage = |path: &str, ordinal: u32, body: String, fields: &ConceptFields| PassageInput {
+        end: text(path).len() as u64,
+        path: path.to_string(),
+        ordinal,
+        start: 0,
+        start_line: 1,
+        end_line: 1,
+        heading_path: String::new(),
+        embed_text: body,
+        fields: fields.clone(),
+    };
+    let a = fields("Note", &["x", "y"]);
+    Ok(vec![
+        passage("document/a.md", 0, text("document/a.md"), &a),
+        passage(
+            "document/a.md",
+            1,
+            "Hello again hello world".to_string(),
+            &a,
+        ),
+        passage(
+            "document/b.md",
+            0,
+            text("document/b.md"),
+            &fields("Skill", &[]),
+        ),
+    ])
+}
+
+#[test]
+fn segments_carry_fields_and_postings() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let bundle = vec![
+        file("document/a.md", "Hello hello world"),
+        file("document/b.md", "Café world"),
+    ];
+    store.install_global("g", pinned(""), bundle).unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let spec = spec("m");
+    let segment = store
+        .ensure_index(
+            "p",
+            global,
+            &spec,
+            8,
+            rich_passages,
+            &[],
+            fake_embed,
+            |_| {},
+        )
+        .unwrap();
+
+    let a = segment.fields("document/a.md").unwrap();
+    assert_eq!(a, &fields("Note", &["x", "y"]));
+    assert_eq!(
+        segment.fields("document/b.md").unwrap().tags,
+        Vec::<String>::new()
+    );
+    assert!(segment.fields("document/c.md").is_none());
+
+    let lexical = segment.lexical();
+    assert_eq!(lexical.tf("hello"), Some([[0, 2], [1, 2]].as_slice()));
+    assert_eq!(
+        lexical.tf("world"),
+        Some([[0, 1], [1, 1], [2, 1]].as_slice())
+    );
+    assert_eq!(lexical.tf("cafe"), Some([[2, 1]].as_slice()));
+    // The concept id is indexed beside the passage: `document/a` in both rows.
+    assert_eq!(lexical.tf("a"), Some([[0, 1], [1, 1]].as_slice()));
+    assert_eq!(
+        lexical.tf("document"),
+        Some([[0, 1], [1, 1], [2, 1]].as_slice())
+    );
+    assert_eq!(lexical.tf("hello world"), None);
+    assert_eq!(lexical.total_tokens(), 5 + 6 + 4);
+    assert_eq!(
+        (lexical.doc_len(0), lexical.doc_len(1), lexical.doc_len(2)),
+        (5, 6, 4)
+    );
+    assert_eq!(
+        segment.lexical().phrase_postings(&["hello".to_string()]),
+        [[0, 2], [1, 2]]
+    );
+    assert_eq!(
+        segment
+            .lexical()
+            .phrase_postings(&["hello".into(), "hello".into()]),
+        [[0, 1]]
+    );
+    assert_eq!(
+        segment
+            .lexical()
+            .phrase_postings(&["world".into(), "hello".into()]),
+        Vec::<[u32; 2]>::new()
+    );
+    // Never across the two columns: `world` ends the passage, `document` starts the id.
+    assert_eq!(
+        segment
+            .lexical()
+            .phrase_postings(&["world".into(), "document".into()]),
+        Vec::<[u32; 2]>::new()
+    );
+
+    // The file on disk reads back the same, and writes the same bytes again.
+    let stored = store.load_index("p", global, &spec).unwrap().unwrap();
+    assert_eq!(stored, segment);
+    let dir = store.shared().join("index");
+    let bytes = fs::read(&files_in(&dir, "idx")[0]).unwrap();
+    assert_eq!(&bytes[8..12], &2u32.to_le_bytes(), "format 2");
+    stored.write(&dir).unwrap();
+    assert_eq!(fs::read(&files_in(&dir, "idx")[0]).unwrap(), bytes);
+}
+
+#[test]
+fn passages_that_disagree_or_are_not_concepts_are_refused() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    store
+        .install_global("g", pinned(""), vec![file("document/a.md", "one")])
+        .unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let spec = spec("m");
+    let escaping = |pack: &Pack| {
+        let mut inputs = whole_files(pack)?;
+        inputs.push(PassageInput {
+            path: "../escape.md".to_string(),
+            ..inputs[0].clone()
+        });
+        Ok(inputs)
+    };
+    let error = store
+        .ensure_index("p", global, &spec, 8, escaping, &[], fake_embed, |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::InvalidIndex { reason } if reason.contains("../escape.md")),
+        "{error}"
+    );
+
+    store
+        .install_global("h", pinned(""), vec![file("document/a.md", "one")])
+        .unwrap();
+    let import = store
+        .snapshot("p")
+        .unwrap()
+        .bundles
+        .into_iter()
+        .find(|bundle| bundle.name.as_deref() == Some("h"))
+        .unwrap();
+    let disagreeing = |pack: &Pack| {
+        let mut inputs = whole_files(pack)?;
+        inputs.push(PassageInput {
+            fields: fields("Note", &["other"]),
+            ..inputs[0].clone()
+        });
+        Ok(inputs)
+    };
+    let error = store
+        .ensure_index("p", &import, &spec, 8, disagreeing, &[], fake_embed, |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::InvalidIndex { reason } if reason.contains("document/a.md") && reason.contains("fields")),
+        "{error}"
+    );
+    assert_eq!(files_in(&store.shared().join("index"), "idx").len(), 0);
+}
+
+#[test]
+fn a_segment_of_the_previous_format_is_rebuilt() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    store
+        .install_global(
+            "g",
+            pinned(""),
+            vec![file("a.md", "alpha"), file("b.md", "beta")],
+        )
+        .unwrap();
+    let snapshot = store.snapshot("p").unwrap();
+    let global = find(&snapshot, Origin::Global);
+    let spec = spec("m");
+    let built = store
+        .ensure_index("p", global, &spec, 8, whole_files, &[], fake_embed, |_| {})
+        .unwrap();
+    let path = files_in(&store.shared().join("index"), "idx")[0].clone();
+    let good = fs::read(&path).unwrap();
+    let mut older = good.clone();
+    older[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&path, &older).unwrap();
+    assert!(store.load_index("p", global, &spec).unwrap().is_none());
+
+    let mut embedded = 0;
+    let rebuilt = store
+        .ensure_index(
+            "p",
+            global,
+            &spec,
+            8,
+            whole_files,
+            &[],
+            |texts| {
+                embedded += texts.len();
+                fake_embed(texts)
+            },
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(embedded, 2);
+    assert_eq!(rebuilt, built);
+    assert_eq!(fs::read(&path).unwrap(), good, "rebuilt byte for byte");
 }
 
 /// The process [`commits_survive_killed_processes`] starts and kills; does

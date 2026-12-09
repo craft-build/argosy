@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - *(index)* passages carry a byte range into their source file and the chunker has a version string, groundwork for the store's index segments; chunking and embedded text are unchanged
+- *(store)* index segments carry word postings (with positions) and the filter fields; vector and BM25 search over segments reproduce SQLite's vec0 and FTS5 rankings, with FTS5's `unicode61` tokenizer ported, checked by a differential test against SQLite. No behaviour change yet
 
 ### Fixed
 
