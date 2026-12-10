@@ -13,6 +13,9 @@ use super::*;
 #[cfg(feature = "default-index")]
 mod search;
 
+mod engine;
+mod engine_search;
+
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
 

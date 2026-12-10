@@ -210,5 +210,13 @@ pub enum Error {
     },
 }
 
+/// The store refused or could not read something; nothing wrong with any
+/// bundle's own content. Lets `?` carry a store error into a crate result.
+impl From<crate::store::StoreError> for Error {
+    fn from(source: crate::store::StoreError) -> Self {
+        Self::Store { source }
+    }
+}
+
 /// Convenient alias for `std::result::Result` with [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;

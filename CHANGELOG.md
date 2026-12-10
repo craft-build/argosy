@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(index)* passages carry a byte range into their source file and the chunker has a version string, groundwork for the store's index segments; chunking and embedded text are unchanged
 - *(store)* index segments carry word postings (with positions) and the filter fields; vector and BM25 search over segments reproduce SQLite's vec0 and FTS5 rankings, with FTS5's `unicode61` tokenizer ported, checked by a differential test against SQLite. No behaviour change yet
+- *(store)* the project engine: opens a project's bundles from the store, refreshes when a manifest moves, builds a lexical-only segment before any embedding so content stays searchable when the model is down, reuses vectors from a bundle's previous version and from other bundles, and searches with both legs. Not wired into the CLI or MCP yet, so no behaviour change
 
 ### Fixed
 

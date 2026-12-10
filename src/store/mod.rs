@@ -31,15 +31,20 @@
 //! Locks are taken inside the methods here, always shared before project, so
 //! callers cannot deadlock. Each is a whole-file lock on its own file, released
 //! by the OS when a process dies. Network filesystems are not supported.
+//!
+//! [`ProjectEngine`] sits on top: one project's snapshot and loaded segments,
+//! with the refresh, build, search and status paths its callers use.
 
 mod codec;
 mod digest;
+mod engine;
 mod error;
 mod files;
 mod index;
 mod journal;
 mod manifest;
 mod pack;
+mod passages;
 mod retention;
 mod search;
 #[cfg(test)]
@@ -53,6 +58,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use digest::Digest;
+pub use engine::{
+    BuildError, BundleStatus, EngineSettings, EngineStatus, EnsureReport, Excluded, IndexState,
+    ProjectEngine,
+};
 pub use error::{Result, StoreError};
 pub use index::{
     ConceptFields, IndexMode, IndexSegment, IndexSpec, ModelIdentity, Passage, PassageInput,
@@ -89,7 +98,8 @@ pub enum Edit {
 }
 
 /// Where a visible bundle came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// The project's own writable bundle.
     Local,

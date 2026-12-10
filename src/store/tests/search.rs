@@ -1,6 +1,7 @@
-//! The SQLite and segment legs side by side: the same corpus in both, and
-//! every query, filter and `k` must give the same hits and scores. Runs only
-//! with `default-index`, where SQLite is compiled in.
+//! The SQLite and store paths side by side: the same corpus in both, and every
+//! query, filter and `k` must give the same hits and scores. The store's side is
+//! the project engine, end to end: its segments, both legs, its hit mapping and
+//! the fusion. Runs only with `default-index`, where SQLite is compiled in.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -9,18 +10,16 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use super::engine::{SLUG, put_all};
 use super::*;
 use crate::bundle::{Argosy, Namespace};
-use crate::concept::{Concept, ConceptId};
-use crate::context::{ProjectContext, QualifiedConceptId};
-use crate::error::Result as IndexResult;
+use crate::context::ProjectContext;
 use crate::index::chunk;
 use crate::index::sqlite::SqliteVecStore;
 use crate::index::tests::{MockEmbedder, fixture, make_argosy};
 use crate::index::{
-    EmbeddingProvider, EmbeddingUnit, EvalDataset, EvalReport, Filter, Index,
-    LEXICAL_ONLY_MODEL_ID, LexicalOnlyProvider, Query, SearchHit, Thresholds, UnitMeta,
-    VectorStore, eval::run_eval, rrf_fuse,
+    EmbeddingProvider, EvalDataset, EvalReport, Filter, Index, LexicalOnlyProvider, Query,
+    SearchHit, Thresholds, VectorStore, rrf_fuse,
 };
 
 /// What a hit is keyed by in both stores.
@@ -38,260 +37,58 @@ fn workspace(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
 }
 
-// --- The chunk loop PR 5 will own ---
-
-/// `UnitMeta::from_concept`'s fields, as a segment stores them.
-fn fields_of(concept: &Concept) -> ConceptFields {
-    ConceptFields {
-        concept_type: concept.concept_type().map(str::to_string),
-        description: concept.description().map(str::to_string),
-        tags: concept.tags().iter().map(|tag| tag.to_string()).collect(),
-        language: concept.frontmatter_str("language").map(str::to_string),
-        category: concept.frontmatter_str("category").map(str::to_string),
-        verified: concept.frontmatter_str("verified").map(str::to_string),
-    }
-}
-
-/// Every passage of `argosy` under `namespaces`, in `gather_concepts`'s walk
-/// order, with `embed_text` the chunk's text.
-fn passages_of(
-    argosy: &Argosy,
-    namespaces: &[Namespace],
-    chunk_config: chunk::ChunkConfig,
-) -> IndexResult<Vec<PassageInput>> {
-    let mut out = Vec::new();
-    for namespace in namespaces {
-        for (id, concept) in argosy.concepts(namespace)? {
-            let fallback = id.as_str().rsplit('/').next().unwrap_or_default();
-            for chunk in chunk::chunk_concept(&concept, fallback, chunk_config) {
-                out.push(PassageInput {
-                    path: format!("{}.md", id.as_str()),
-                    ordinal: chunk.ordinal,
-                    start: chunk.start_byte,
-                    end: chunk.end_byte,
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    heading_path: chunk.heading_path,
-                    embed_text: chunk.text,
-                    fields: fields_of(&concept),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
 // --- The two stores over one project ---
-
-/// The loaded segments of every visible argosy, as a [`VectorStore`], so
-/// `Index::search`, `rrf_fuse` and `run_eval` run over the legs unchanged.
-/// Writes are not implemented: segments are built, not upserted.
-struct Segments {
-    model_id: String,
-    visible: Vec<(String, IndexSegment)>,
-    packs: Vec<Pack>,
-}
-
-impl Segments {
-    /// One segment per visible argosy of `ctx`, packs written under `dir`:
-    /// embedded with `embedder`, or lexical-only without one.
-    fn build(ctx: &ProjectContext, dir: &Path, embedder: Option<&MockEmbedder>) -> Self {
-        let chunk_config = chunk::ChunkConfig::default();
-        let spec = IndexSpec {
-            identity: ModelIdentity::simple(
-                embedder.map_or(LEXICAL_ONLY_MODEL_ID, MockEmbedder::model_id),
-            ),
-            mode: if embedder.is_some() {
-                IndexMode::Vectors
-            } else {
-                IndexMode::LexicalOnly
-            },
-            chunker: chunk_config.identity(),
-        };
-        let mut segments = Self {
-            model_id: spec.identity.model.clone(),
-            visible: Vec::new(),
-            packs: Vec::new(),
-        };
-        let mut visit = |name: &str, argosy: &Argosy, is_local: bool| {
-            let files =
-                crate::package::pack_files(argosy.root().expect("a directory bundle")).unwrap();
-            let id = Pack::write(dir, files).unwrap();
-            let pack = Pack::open(dir, id).unwrap();
-            let namespaces: Vec<Namespace> = NAMESPACES
-                .iter()
-                .filter(|namespace| is_local || **namespace != Namespace::Memory)
-                .cloned()
-                .collect();
-            let inputs = passages_of(argosy, &namespaces, chunk_config).unwrap();
-            let known: HashMap<Digest, Vec<f32>> = match embedder {
-                Some(embedder) => {
-                    let texts: Vec<String> = inputs
-                        .iter()
-                        .map(|input| input.embed_text.clone())
-                        .collect();
-                    let vectors = embedder.embed(&texts).unwrap();
-                    inputs
-                        .iter()
-                        .zip(&vectors)
-                        .map(|(input, vector)| {
-                            (Digest::of(input.embed_text.as_bytes()), vector.clone())
-                        })
-                        .collect()
-                }
-                None => HashMap::new(),
-            };
-            let width = embedder.map_or(0, |_| 128);
-            let segment = IndexSegment::assemble(&pack, &spec, width, inputs, &known).unwrap();
-            segments.visible.push((name.to_string(), segment));
-            segments.packs.push(pack);
-        };
-        let local: &Argosy = ctx.local();
-        visit(local.manifest().name(), local, true);
-        for argosy in ctx.imported() {
-            visit(argosy.manifest().name(), argosy, false);
-        }
-        segments
-    }
-
-    fn shown(&self) -> Vec<Visible<'_>> {
-        self.visible
-            .iter()
-            .map(|(name, segment)| Visible {
-                argosy: name,
-                segment,
-            })
-            .collect()
-    }
-
-    fn hit(&self, hit: Hit) -> IndexResult<SearchHit> {
-        let (argosy, segment) = &self.visible[hit.bundle];
-        let passage = &segment.passages()[hit.passage];
-        let source = self.packs[hit.bundle]
-            .read(&passage.path)
-            .expect("a passage's file is in its pack");
-        let text = std::str::from_utf8(&source[passage.start as usize..passage.end as usize])
-            .map_err(|_| {
-                crate::error::IndexSnafu {
-                    reason: format!("`{}` is not UTF-8 at its passage", passage.path),
-                }
-                .build()
-            })?;
-        let fields = segment.fields(&passage.path).cloned().unwrap_or_default();
-        Ok(SearchHit {
-            concept: key_of(argosy, passage),
-            score: hit.score,
-            meta: UnitMeta {
-                concept_type: fields.concept_type,
-                description: fields.description,
-                tags: fields.tags,
-                language: fields.language,
-                category: fields.category,
-            },
-            chunk_ordinal: passage.ordinal,
-            heading_path: passage.heading_path.clone(),
-            start_line: passage.start_line,
-            end_line: passage.end_line,
-            passage: text.to_string(),
-        })
-    }
-}
-
-/// A passage's concept, from its path: what `gather_concepts` would record.
-fn key_of(argosy: &str, passage: &Passage) -> QualifiedConceptId {
-    QualifiedConceptId {
-        argosy: argosy.to_string(),
-        namespace: Namespace::from_dir_name(passage.path.split('/').next().unwrap_or_default()),
-        id: ConceptId::try_from(Path::new(&passage.path)).expect("a concept path"),
-    }
-}
-
-impl VectorStore for Segments {
-    fn model_id(&self) -> Option<&str> {
-        Some(&self.model_id)
-    }
-
-    fn recorded_dimensions(&self) -> Option<usize> {
-        self.visible
-            .first()
-            .map(|(_, segment)| segment.dimensions() as usize)
-    }
-
-    fn set_model_id(&mut self, id: &str) -> IndexResult<()> {
-        self.model_id = id.to_string();
-        Ok(())
-    }
-
-    fn upsert(&mut self, _: &[EmbeddingUnit]) -> IndexResult<()> {
-        panic!("segments are built from a pack, not upserted")
-    }
-
-    fn remove_concept(&mut self, _: &QualifiedConceptId) -> IndexResult<()> {
-        panic!("segments are built from a pack, not edited")
-    }
-
-    fn unit_hashes(&self) -> IndexResult<HashMap<QualifiedConceptId, String>> {
-        // One entry per concept: the first passage's embed hash stands in for
-        // the concept hash SQLite stores on every row.
-        let mut out = HashMap::new();
-        for (argosy, segment) in &self.visible {
-            for passage in segment.passages() {
-                out.entry(key_of(argosy, passage))
-                    .or_insert_with(|| passage.embed_hash.to_string());
-            }
-        }
-        Ok(out)
-    }
-
-    fn clear(&mut self) -> IndexResult<()> {
-        panic!("segments are built from a pack, not cleared")
-    }
-
-    fn search(&self, vector: &[f32], k: usize, filter: &Filter) -> IndexResult<Vec<SearchHit>> {
-        let shown = self.shown();
-        let hits = vector_leg(vector, &shown, k, filter).map_err(|error| {
-            crate::error::IndexSnafu {
-                reason: error.to_string(),
-            }
-            .build()
-        })?;
-        hits.into_iter().map(|hit| self.hit(hit)).collect()
-    }
-
-    fn lexical_search(&self, text: &str, k: usize, filter: &Filter) -> IndexResult<Vec<SearchHit>> {
-        let shown = self.shown();
-        lexical_leg(text, &shown, k, filter)
-            .into_iter()
-            .map(|hit| self.hit(hit))
-            .collect()
-    }
-}
 
 /// The same project in both stores.
 struct Both {
     ctx: ProjectContext,
     sqlite: Index<MockEmbedder, SqliteVecStore>,
-    segments: Segments,
+    engine: ProjectEngine<MockEmbedder>,
     embedder: MockEmbedder,
-    // Kept alive for the SQLite file and the packs.
-    _dirs: (TempDir, TempDir),
+    // Kept alive for the SQLite file and the store.
+    _dirs: (TempDir, Scratch),
+}
+
+/// Writes `ctx`'s project into `store`: the local bundle as the project's
+/// own, each import under a checkout name of its own.
+fn write_project(store: &Store, ctx: &ProjectContext) {
+    let local: &Argosy = ctx.local();
+    put_all(store, SLUG, local.root().expect("a directory bundle"));
+    for (at, argosy) in ctx.imported().enumerate() {
+        store
+            .install_project(
+                SLUG,
+                &format!("import-{at}"),
+                pinned(""),
+                crate::package::pack_files(argosy.root().expect("a directory bundle")).unwrap(),
+            )
+            .unwrap();
+    }
 }
 
 fn both(ctx: ProjectContext) -> Both {
-    let dirs = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    let embedder = MockEmbedder::new();
+    let sqlite_dir = TempDir::new().unwrap();
+    let scratch = Scratch::new();
     let mut sqlite = Index::new(
         MockEmbedder::new(),
-        SqliteVecStore::open(dirs.0.path().join("index.db")).unwrap(),
+        SqliteVecStore::open(sqlite_dir.path().join("index.db")).unwrap(),
     );
     sqlite.reconcile(&ctx).unwrap();
-    let segments = Segments::build(&ctx, dirs.1.path(), Some(&embedder));
+    write_project(&scratch.store(), &ctx);
+    let mut engine = ProjectEngine::open(
+        &scratch.store(),
+        SLUG,
+        MockEmbedder::new(),
+        EngineSettings::default(),
+    )
+    .unwrap();
+    engine.ensure_indexed(|_| {}).unwrap();
     Both {
         ctx,
         sqlite,
-        segments,
-        embedder,
-        _dirs: dirs,
+        engine,
+        embedder: MockEmbedder::new(),
+        _dirs: (sqlite_dir, scratch),
     }
 }
 
@@ -483,6 +280,21 @@ fn assert_same(sqlite: &[SearchHit], store: &[SearchHit], tie: f32, what: &str) 
     );
 }
 
+/// A query with no tokens embeds to the zero vector: every passage scores
+/// alike and nothing ranks, so which `k` of them come back is each side's own
+/// pick, and vec0's is not the store's. What holds is that both tie
+/// throughout, at the score their arithmetic gives, and return as many.
+fn assert_tied(sqlite: &[SearchHit], store: &[SearchHit], what: &str) {
+    assert_eq!(sqlite.len(), store.len(), "{what}: lengths");
+    for (side, hits, score) in [("vec0", sqlite, 0.5), ("the store", store, 0.0)] {
+        assert!(
+            hits.iter().all(|hit| (hit.score - score).abs() <= 1e-5),
+            "{what}: {side} does not tie at {score}: {:?}",
+            top(hits)
+        );
+    }
+}
+
 /// Every passage of `ctx`'s argosies named in `names`, as the default walk
 /// sees them: the local bundle whole, imports without their memory.
 fn words(ctx: &ProjectContext, names: &[&str]) -> BTreeSet<String> {
@@ -499,7 +311,10 @@ fn words(ctx: &ProjectContext, names: &[&str]) -> BTreeSet<String> {
             .filter(|namespace| is_local || **namespace != Namespace::Memory)
             .cloned()
             .collect();
-        for input in passages_of(argosy, &namespaces, chunk::ChunkConfig::default()).unwrap() {
+        let found =
+            super::super::passages::passages(argosy, &namespaces, chunk::ChunkConfig::default())
+                .unwrap();
+        for input in &found.inputs {
             for word in input.embed_text.split(|c: char| !c.is_alphanumeric()) {
                 if !word.is_empty() {
                     out.insert(word.to_string());
@@ -638,24 +453,24 @@ fn matrix_queries(words: &BTreeSet<String>) -> Vec<String> {
 /// full ranking; the store has no such limit.
 const SQLITE_K_CAP: usize = 4096;
 
-fn check(both: &Both, query: &str, filter: &Filter, k: usize, what: &str) {
+fn check(both: &mut Both, query: &str, filter: &Filter, k: usize, what: &str) {
     let vector = both.embedder.embed(&[query.to_string()]).unwrap().remove(0);
     let sqlite = both
         .sqlite
         .store()
         .search(&vector, k.min(SQLITE_K_CAP), filter)
         .unwrap();
-    let store = both.segments.search(&vector, k, filter).unwrap();
+    let visible = both.engine.visible();
+    let store = vector_leg(&vector, &visible, k, filter).unwrap();
+    let store = both.engine.hits_of(store).unwrap();
     let store = &store[..store.len().min(sqlite.len().max(k.min(SQLITE_K_CAP)))];
     // vec0 reports the L2 distance; over unit vectors its square is 2 − 2·cosine.
-    // A query with no tokens embeds to the zero vector, where nothing ties or
-    // ranks: only the hit set can be compared.
     let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let tie = if (norm - 1.0).abs() < 1e-6 {
-        1e-5
-    } else {
-        f32::INFINITY
-    };
+    let ranked = (norm - 1.0).abs() < 1e-6;
+    // A query with no tokens embeds to the zero vector, where every passage
+    // scores alike: vec0's distances still carry float noise, so for the
+    // fusion below nothing less than everything counts as a tie.
+    let tie = if ranked { 1e-5 } else { f32::INFINITY };
     let cosine: Vec<SearchHit> = sqlite
         .iter()
         .cloned()
@@ -664,19 +479,26 @@ fn check(both: &Both, query: &str, filter: &Filter, k: usize, what: &str) {
             hit
         })
         .collect();
-    assert_same(
-        &cosine,
-        store,
-        tie,
-        &format!("{what}: vector leg of {query:?}"),
-    );
+    if ranked {
+        assert_same(
+            &cosine,
+            store,
+            tie,
+            &format!("{what}: vector leg of {query:?}"),
+        );
+    } else {
+        assert_tied(&cosine, store, &format!("{what}: vector leg of {query:?}"));
+    }
 
     let sqlite = both
         .sqlite
         .store()
         .lexical_search(query, k, filter)
         .unwrap();
-    let store = both.segments.lexical_search(query, k, filter).unwrap();
+    let store = both
+        .engine
+        .hits_of(lexical_leg(query, &visible, k, filter))
+        .unwrap();
     let mut a = keyed(&sqlite);
     let mut b = keyed(&store);
     a.sort_by(|x, y| x.0.cmp(&y.0));
@@ -698,21 +520,182 @@ fn check(both: &Both, query: &str, filter: &Filter, k: usize, what: &str) {
         1e-6,
         &format!("{what}: lexical leg of {query:?}"),
     );
+
+    // The fused list is the fusion of exactly the two legs above, at the
+    // engine's own depth, truncated to `k`.
+    let fused_k = k.min(SQLITE_FUSED_K_CAP);
+    let fetch = crate::index::hybrid_fetch_k(fused_k);
+    let store_vector = store_vector_leg(&vector, &visible, fetch, filter, both);
+    let store_words = store_words_leg(query, &visible, fetch, filter, both);
+    let expected = rrf_fuse(&[store_vector.clone(), store_words.clone()], fused_k);
+    let found = both
+        .engine
+        .search(&Query {
+            text: query.to_string(),
+            k: fused_k,
+            filter: filter.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        keyed(&found),
+        keyed(&expected),
+        "{what}: fused at k = {fused_k} of {query:?}"
+    );
+
+    // End to end against `Index::search`, once per query and filter, at a
+    // depth that covers the corpus so no tie group is cut by the fetch window.
+    if k < 10_000 {
+        return;
+    }
+    let sqlite = rrf_fuse(
+        &[
+            as_the_store_scores(
+                both.sqlite.store().search(&vector, fetch, filter).unwrap(),
+                &store_vector,
+                tie,
+                true,
+            ),
+            as_the_store_scores(
+                both.sqlite
+                    .store()
+                    .lexical_search(query, fetch, filter)
+                    .unwrap(),
+                &store_words,
+                1e-6,
+                false,
+            ),
+        ],
+        fused_k,
+    );
+    assert_same(
+        &sqlite,
+        &found,
+        1e-6,
+        &format!("{what}: fused by SQLite of {query:?}"),
+    );
+}
+
+/// vec0 caps `k` at 4,096 on the vector leg's over-fetch, so `Index::search`
+/// can go no deeper than a quarter of that end to end.
+const SQLITE_FUSED_K_CAP: usize = SQLITE_K_CAP / 4;
+
+fn key(hit: &SearchHit) -> Key {
+    (
+        hit.concept.argosy.clone(),
+        hit.concept.namespace.as_dir_name().to_string(),
+        hit.concept.id.as_str().to_string(),
+        hit.chunk_ordinal,
+    )
+}
+
+/// The store's vector leg, as `(key, cosine)`.
+fn store_vector_leg(
+    vector: &[f32],
+    visible: &[Visible<'_>],
+    fetch: usize,
+    filter: &Filter,
+    both: &Both,
+) -> Vec<SearchHit> {
+    let hits = vector_leg(vector, visible, fetch, filter).unwrap();
+    both.engine.hits_of(hits).unwrap()
+}
+
+/// The store's lexical leg.
+fn store_words_leg(
+    query: &str,
+    visible: &[Visible<'_>],
+    fetch: usize,
+    filter: &Filter,
+    both: &Both,
+) -> Vec<SearchHit> {
+    let hits = lexical_leg(query, visible, fetch, filter);
+    both.engine.hits_of(hits).unwrap()
+}
+
+/// SQLite's leg scored and ordered as the store scores and orders it. vec0's
+/// distances and FTS5's BM25 carry float noise where the store's are exact: an
+/// orthogonal passage's `1 − d²/2` lands either side of 0, and `rrf_fuse`
+/// gives only *equal* scores a shared rank, so SQLite's ranking of a true tie
+/// is noise and so is any fusion built on it. Where a score agrees with the
+/// store's within `tolerance` it becomes the store's; the leg is then ordered
+/// as the store orders it (the legs themselves are compared as found). A
+/// vector leg arrives as vec0's L2 distance and leaves as the cosine.
+fn as_the_store_scores(
+    sqlite: Vec<SearchHit>,
+    exact: &[SearchHit],
+    tolerance: f32,
+    vector_leg: bool,
+) -> Vec<SearchHit> {
+    let exact: HashMap<Key, f32> = exact.iter().map(|hit| (key(hit), hit.score)).collect();
+    let mut out: Vec<SearchHit> = sqlite
+        .into_iter()
+        .map(|mut hit| {
+            hit.score = if vector_leg {
+                1.0 - hit.score * hit.score / 2.0
+            } else {
+                hit.score
+            };
+            if let Some(score) = exact.get(&key(&hit)) {
+                // As the leg comparisons judge agreement: absolute for a
+                // cosine, relative for a BM25 score.
+                let within = (hit.score - score).abs()
+                    <= if vector_leg {
+                        tolerance
+                    } else {
+                        tolerance * score.abs().max(1.0)
+                    };
+                if within {
+                    hit.score = *score;
+                }
+            }
+            hit
+        })
+        .collect();
+    // As the store orders a leg: score, then argosy name, passage path and
+    // ordinal.
+    let order = |hit: &SearchHit| {
+        (
+            hit.concept.argosy.clone(),
+            format!("{}.md", hit.concept.id),
+            hit.chunk_ordinal,
+        )
+    };
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| order(a).cmp(&order(b)))
+    });
+    out
 }
 
 /// Small `k` must be a prefix of the store's own full ranking.
 fn check_prefixes(both: &Both, query: &str, filter: &Filter) {
     let vector = both.embedder.embed(&[query.to_string()]).unwrap().remove(0);
-    let full = both.segments.search(&vector, 10_000, filter).unwrap();
-    let lexical_full = both.segments.lexical_search(query, 10_000, filter).unwrap();
+    let visible = both.engine.visible();
+    let full = both
+        .engine
+        .hits_of(vector_leg(&vector, &visible, 10_000, filter).unwrap())
+        .unwrap();
+    let lexical_full = both
+        .engine
+        .hits_of(lexical_leg(query, &visible, 10_000, filter))
+        .unwrap();
     for k in [1usize, 3, 5, 10] {
+        let prefix = both
+            .engine
+            .hits_of(vector_leg(&vector, &visible, k, filter).unwrap())
+            .unwrap();
         assert_eq!(
-            keyed(&both.segments.search(&vector, k, filter).unwrap()),
+            keyed(&prefix),
             keyed(&full)[..k.min(full.len())],
             "{query:?}"
         );
+        let prefix = both
+            .engine
+            .hits_of(lexical_leg(query, &visible, k, filter))
+            .unwrap();
         assert_eq!(
-            keyed(&both.segments.lexical_search(query, k, filter).unwrap()),
+            keyed(&prefix),
             keyed(&lexical_full)[..k.min(lexical_full.len())],
             "{query:?}"
         );
@@ -722,19 +705,19 @@ fn check_prefixes(both: &Both, query: &str, filter: &Filter) {
 #[test]
 fn the_legs_match_sqlite_on_the_eval_corpus() {
     let (_dir, ctx) = corpus_a();
-    let both = both(ctx);
+    let mut both = both(ctx);
     let words = words(&both.ctx, &["argosy-docs"]);
     for filter in filters(&both.ctx) {
         for query in matrix_queries(&words) {
             for k in [1, 3, 5, 10, 10_000] {
-                check(&both, &query, &filter, k, "corpus a");
+                check(&mut both, &query, &filter, k, "corpus a");
             }
             check_prefixes(&both, &query, &filter);
         }
     }
     for word in &words {
         for k in [5, 10_000] {
-            check(&both, word, &Filter::default(), k, "corpus a words");
+            check(&mut both, word, &Filter::default(), k, "corpus a words");
         }
     }
 }
@@ -742,7 +725,7 @@ fn the_legs_match_sqlite_on_the_eval_corpus() {
 #[test]
 fn the_legs_match_sqlite_on_a_project_with_rule_imports() {
     let (_local, _imported, ctx) = corpus_b();
-    let both = both(ctx);
+    let mut both = both(ctx);
     let names = names(&both.ctx);
     let words = words(
         &both.ctx,
@@ -751,30 +734,36 @@ fn the_legs_match_sqlite_on_a_project_with_rule_imports() {
     for filter in filters(&both.ctx) {
         for query in matrix_queries(&words) {
             for k in [1, 3, 5, 10, 10_000] {
-                check(&both, &query, &filter, k, "corpus b");
+                check(&mut both, &query, &filter, k, "corpus b");
             }
         }
     }
     for word in &words {
-        check(&both, word, &Filter::default(), 10_000, "corpus b words");
+        check(
+            &mut both,
+            word,
+            &Filter::default(),
+            10_000,
+            "corpus b words",
+        );
     }
 }
 
 #[test]
 fn the_legs_match_sqlite_on_a_tricky_corpus() {
     let (_dir, ctx) = corpus_c();
-    let both = both(ctx);
+    let mut both = both(ctx);
     let words = words(&both.ctx, &["tricky"]);
     for filter in filters(&both.ctx) {
         for query in matrix_queries(&words) {
             for k in [1, 3, 5, 10, 10_000] {
-                check(&both, &query, &filter, k, "corpus c");
+                check(&mut both, &query, &filter, k, "corpus c");
             }
         }
     }
     for word in &words {
         for k in [5, 10_000] {
-            check(&both, word, &Filter::default(), k, "corpus c words");
+            check(&mut both, word, &Filter::default(), k, "corpus c words");
         }
     }
 }
@@ -881,9 +870,9 @@ fn an_empty_quoted_term_matches_nothing_in_either() {
     // What FTS5 does with `""` in the OR list, probed: nothing, and the
     // other terms score as if it were absent.
     let (_dir, ctx) = corpus_c();
-    let both = both(ctx);
+    let mut both = both(ctx);
     for query in ["\u{5B0}", "omnipresent \u{5B0}", "\u{5B0} omnipresent"] {
-        check(&both, query, &Filter::default(), 10_000, "empty term");
+        check(&mut both, query, &Filter::default(), 10_000, "empty term");
     }
 }
 
@@ -912,24 +901,40 @@ fn print_report(report: &EvalReport) {
     }
 }
 
-/// The CI lexical job's floors over a lexical-only segment: no model, the
-/// fusion and eval paths unchanged.
+/// The CI lexical job's floors through the engine, in lexical mode: no model,
+/// the fusion and eval paths unchanged.
 #[test]
-fn the_retrieval_eval_passes_its_lexical_floors_over_segments() {
+fn the_retrieval_eval_passes_its_lexical_floors_over_the_engine() {
     let ctx = ProjectContext::open(workspace("evals/corpus"), []).unwrap();
-    let dir = TempDir::new().unwrap();
-    let segments = Segments::build(&ctx, dir.path(), None);
-    assert_eq!(segments.visible[0].1.dimensions(), 0);
-    let index = Index::new(LexicalOnlyProvider, segments);
+    let scratch = Scratch::new();
+    write_project(&scratch.store(), &ctx);
+    let mut engine = ProjectEngine::open(
+        &scratch.store(),
+        SLUG,
+        LexicalOnlyProvider,
+        EngineSettings::default(),
+    )
+    .unwrap();
+    let built = engine.ensure_indexed(|_| {}).unwrap();
+    assert!(built.built == ["argosy-docs"], "{built:?}");
+    assert_eq!(built.embedded, 0);
+    let status = engine.status().unwrap();
+    assert!(
+        status.complete
+            && status
+                .bundles
+                .iter()
+                .all(|bundle| bundle.state == IndexState::LexicalOnly)
+    );
     let mut floors = Thresholds::new();
     floors.with_recall(5, 0.9).with_mrr(0.75);
-    let report = run_eval(&index, &ctx, &dataset(Some(floors))).unwrap();
+    let report = engine.eval(&dataset(Some(floors))).unwrap();
     print_report(&report);
     assert!(report.passed, "{report:?}");
 }
 
-/// The dataset's own floors with the default model, over a `Vectors` segment
-/// the store built with the real embedder.
+/// The dataset's own floors with the default model, through the engine and a
+/// `Vectors` segment it built.
 #[test]
 #[ignore = "embeds the corpus with the default model; run locally in release, numbers in the PR"]
 fn the_retrieval_eval_passes_its_floors_with_the_default_model() {
@@ -938,61 +943,30 @@ fn the_retrieval_eval_passes_its_floors_with_the_default_model() {
 
     let scratch = Scratch::new();
     let store = scratch.store();
-    let files = crate::package::pack_files(&workspace("evals/corpus")).unwrap();
     store
-        .install_global("argosy-docs", pinned(""), files)
+        .commit_local_edits(
+            SLUG,
+            crate::package::pack_files(&workspace("evals/corpus"))
+                .unwrap()
+                .into_iter()
+                .map(|file| Edit::Put {
+                    file,
+                    expect: Expect::Absent,
+                })
+                .collect(),
+        )
         .unwrap();
-    let snapshot = store.snapshot("p").unwrap();
-    let bundle = &snapshot.bundles[0];
-    let ctx = ProjectContext::open(workspace("evals/corpus"), []).unwrap();
-    let chunk_config = chunk::ChunkConfig::default();
-    let inputs = passages_of(ctx.local(), &NAMESPACES, chunk_config).unwrap();
-
     let config = Config::default();
     let cache = std::env::var_os("ARGOSY_EMBED_CACHE_DIR")
         .is_none()
         .then(|| config.embed_cache_dir())
         .flatten();
     let provider = LazyAnimistProvider::from_config(&config, cache).unwrap();
-    let spec = IndexSpec {
-        identity: provider.spec().identity(),
-        mode: IndexMode::Vectors,
-        chunker: chunk_config.identity(),
-    };
-    let segment = store
-        .ensure_index(
-            "p",
-            bundle,
-            &spec,
-            32,
-            |_| Ok(inputs.clone()),
-            &[],
-            |texts: &[&str]| {
-                let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
-                provider
-                    .embed(&texts)
-                    .map_err(|error| StoreError::InvalidIndex {
-                        reason: error.to_string(),
-                    })
-            },
-            |_| {},
-        )
-        .unwrap();
-    let pack = store
-        .snapshot("p")
-        .unwrap()
-        .bundles
-        .into_iter()
-        .next()
-        .expect("the installed bundle")
-        .pack;
-    let segments = Segments {
-        model_id: provider.model_id().to_string(),
-        visible: vec![("argosy-docs".to_string(), segment)],
-        packs: vec![pack],
-    };
-    let index = Index::new(provider, segments);
-    let report = run_eval(&index, &ctx, &dataset(None)).unwrap();
+    let mut engine =
+        ProjectEngine::open(&store, SLUG, provider, EngineSettings::default()).unwrap();
+    let built = engine.ensure_indexed(|_| {}).unwrap();
+    assert!(built.errors.is_empty(), "{built:?}");
+    let report = engine.eval(&dataset(None)).unwrap();
     print_report(&report);
     assert!(report.passed, "{report:?}");
 }
@@ -1048,14 +1022,6 @@ fn bench_bundle(count: usize) -> TempDir {
     make_argosy("bench", &refs)
 }
 
-fn bench_spec() -> IndexSpec {
-    IndexSpec {
-        identity: ModelIdentity::simple(BENCH_MODEL),
-        mode: IndexMode::Vectors,
-        chunker: chunk::ChunkConfig::default().identity(),
-    }
-}
-
 fn bench_embedder() -> MockEmbedder {
     MockEmbedder::with_model_id(BENCH_MODEL).with_dimension(384)
 }
@@ -1076,7 +1042,6 @@ fn bench_child() {
     };
     let root = Path::new(&root);
     let started = Instant::now();
-    let embedder = bench_embedder();
     let query = || Query::unscoped(BENCH_QUERY, 10);
     let (elapsed, verifying) = match role.as_str() {
         "sqlite" => {
@@ -1090,22 +1055,6 @@ fn bench_child() {
         }
         role @ ("store" | "filtered") => {
             let store = Store::open(root.join("store")).unwrap();
-            let snapshot = store.snapshot("p").unwrap();
-            let spec = bench_spec();
-            let mut segments = Segments {
-                model_id: BENCH_MODEL.to_string(),
-                visible: Vec::new(),
-                packs: Vec::new(),
-            };
-            for bundle in &snapshot.bundles {
-                let segment = store.load_index("p", bundle, &spec).unwrap().unwrap();
-                segments
-                    .visible
-                    .push((bundle.name.clone().unwrap_or_default(), segment));
-            }
-            for bundle in snapshot.bundles {
-                segments.packs.push(bundle.pack);
-            }
             let filter = if role == "filtered" {
                 Filter {
                     namespaces: Some(vec![Namespace::Document]),
@@ -1114,17 +1063,15 @@ fn bench_child() {
             } else {
                 Filter::default()
             };
-            let vector = embedder
-                .embed_query(&[BENCH_QUERY.to_string()])
-                .unwrap()
-                .remove(0);
-            // `hybrid_fetch_k(10)`, the depth `Index::search` fetches per leg.
-            let fetch = 40;
-            let vectors = segments.search(&vector, fetch, &filter).unwrap();
-            let lexical = segments
-                .lexical_search(BENCH_QUERY, fetch, &filter)
-                .unwrap();
-            let hits = rrf_fuse(&[vectors, lexical], 10);
+            let query = Query {
+                text: BENCH_QUERY.to_string(),
+                k: 10,
+                filter,
+            };
+            let mut engine =
+                ProjectEngine::open(&store, "p", bench_embedder(), EngineSettings::default())
+                    .unwrap();
+            let hits = engine.search(&query).unwrap();
             assert_eq!(hits.len(), 10);
             if role == "filtered" {
                 assert!(
@@ -1204,30 +1151,29 @@ fn fresh_process_open_and_search_is_no_slower_than_sqlite() {
         assert_eq!(sqlite.reconcile(&ctx).unwrap().passages, count);
 
         let store = Store::open(root.join("store")).unwrap();
-        let files = crate::package::pack_files(bundle_dir.path()).unwrap();
-        store.install_global("bench", pinned(""), files).unwrap();
-        let snapshot = store.snapshot("p").unwrap();
-        let bundle = &snapshot.bundles[0];
-        let embedder = bench_embedder();
-        let inputs = passages_of(ctx.local(), &NAMESPACES, chunk::ChunkConfig::default()).unwrap();
-        assert_eq!(inputs.len(), count);
-        let segment = store
-            .ensure_index(
+        store
+            .commit_local_edits(
                 "p",
-                bundle,
-                &bench_spec(),
-                64,
-                |_| -> Result<Vec<PassageInput>> { Ok(inputs.clone()) },
-                &[],
-                |texts: &[&str]| -> Result<Vec<Vec<f32>>> {
-                    let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
-                    Ok(embedder.embed(&texts).unwrap())
-                },
-                |_| {},
+                crate::package::pack_files(bundle_dir.path())
+                    .unwrap()
+                    .into_iter()
+                    .map(|file| Edit::Put {
+                        file,
+                        expect: Expect::Absent,
+                    })
+                    .collect(),
             )
             .unwrap();
-        assert_eq!(segment.passages().len(), count);
-        let index = files_in(&store.shared().join("index"), "idx")[0].clone();
+        let mut engine =
+            ProjectEngine::open(&store, "p", bench_embedder(), EngineSettings::default()).unwrap();
+        let built = engine.ensure_indexed(|_| {}).unwrap();
+        assert_eq!(built.passages, count);
+        assert!(built.errors.is_empty(), "{built:?}");
+        // The vectors segment, the larger of the local bundle's two.
+        let index = files_in(&store.project_dir("p").unwrap().join("index"), "idx")
+            .into_iter()
+            .max_by_key(|path| fs::metadata(path).unwrap().len())
+            .unwrap();
 
         let (mut sqlite, mut store, mut verifying) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..7 {

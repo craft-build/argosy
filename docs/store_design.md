@@ -197,7 +197,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 
 ## What is built
 
-`src/store/` holds the format, scopes, locks, atomic writes, cleanup and both search legs: about 4,000 lines, a third of it FTS5's tokenizer tables, plus 3,000 lines of tests. It needs no new dependency, and **nothing in Argosy uses it yet**, so it changes no behaviour.
+`src/store/` holds the format, scopes, locks, atomic writes, cleanup, both search legs and the project engine: about 4,800 lines, a third of it FTS5's tokenizer tables, plus 4,800 lines of tests. It needs no new dependency, and **nothing in Argosy uses it yet**, so it changes no behaviour.
 
 | Included | Not included yet |
 |---|---|
@@ -206,11 +206,13 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 | Local edits with conflict detection and history | Partial-fetch tools |
 | Vector reuse, batched embedding with a resumable journal, export, sidecar comparison | |
 | BM25 and vector search over segments, with SQLite's rankings | |
+| The project engine: open, refresh, build, search, status and eval over a project's bundles | |
 
 **Tested in CI on Linux, macOS and Windows:**
 - The store tests run on all three, including a run that kills writer and indexer processes at random while readers check every pack and index.
 - Flipping any single bit of a pack or index file is detected, and so is a torn or altered journal record.
 - The tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point, and both legs give SQLite's hits, scores and order on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`.
+- The engine's reconcile and search scenarios run on all three, including two processes that open a new project together and embed each passage once. Its search gives the fusion of the two legs over the same corpora, and its hit mapping and depth are checked against SQLite's end to end: vec0's float noise can split an exact tie that the store keeps, so the fused comparison scores SQLite's legs as the store scores them.
 
 **Not tested:**
 - **Power loss.** The code flushes in the right order, but tests only kill processes.

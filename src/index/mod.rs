@@ -166,7 +166,9 @@ pub struct SearchHit {
     pub start_line: u32,
     /// 1-based last body line of the matched passage.
     pub end_line: u32,
-    /// The matched passage as embedded (prefix included, invisible characters stripped).
+    /// The matched passage: as embedded for `Index::search` (prefix included,
+    /// invisible characters stripped), as written in the bundle for
+    /// [`crate::store::ProjectEngine::search`].
     pub passage: String,
 }
 
@@ -449,7 +451,7 @@ struct GatheredConcept {
 
 /// The per-leg candidate depth hybrid search fetches before fusing: several
 /// times `k` with a floor, so fusion sees past each leg's top handful.
-fn hybrid_fetch_k(k: usize) -> usize {
+pub(crate) fn hybrid_fetch_k(k: usize) -> usize {
     (k * 4).max(32)
 }
 

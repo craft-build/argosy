@@ -386,15 +386,28 @@ pub fn run_eval<P: super::EmbeddingProvider, S: super::VectorStore>(
     context: &crate::context::ProjectContext,
     dataset: &EvalDataset,
 ) -> Result<EvalReport> {
-    dataset.validate()?;
-
-    // Label hygiene: every expected and absent URI must be in the built book.
-    let indexed: HashSet<String> = index
+    let indexed = index
         .store()
         .unit_hashes()?
         .keys()
         .map(|qid| qid.to_uri())
         .collect();
+    run_eval_over(dataset, &indexed, |text, k| {
+        index.search(context, &Query::unscoped(text, k))
+    })
+}
+
+/// [`run_eval`] over any search path: `indexed` holds the URI of every concept
+/// the built index holds, and `search` runs one query at an over-fetch depth,
+/// as [`Index::search`] does.
+pub fn run_eval_over(
+    dataset: &EvalDataset,
+    indexed: &HashSet<String>,
+    mut search: impl FnMut(&str, usize) -> Result<Vec<SearchHit>>,
+) -> Result<EvalReport> {
+    dataset.validate()?;
+
+    // Label hygiene: every expected and absent URI must be in the built book.
     let mut unknown: Vec<String> = Vec::new();
     for query in &dataset.queries {
         for uri in query.expected.iter().chain(&query.absent) {
@@ -424,7 +437,7 @@ pub fn run_eval<P: super::EmbeddingProvider, S: super::VectorStore>(
     let fetch = super::hybrid_fetch_k(max_k);
     let mut queries = Vec::with_capacity(dataset.queries.len());
     for query in &dataset.queries {
-        let hits = index.search(context, &Query::unscoped(&query.query, fetch))?;
+        let hits = search(&query.query, fetch)?;
         queries.push(score_query(query, &hits, &ks, absent_window));
     }
 

@@ -98,14 +98,23 @@ impl Argosy {
     }
 
     fn from_source(source: Source, location: PathBuf) -> Result<Self> {
+        let manifest = Self::read_manifest(&source, &location)?;
+        Ok(Self { source, manifest })
+    }
+
+    /// The root manifest of the bundle `files` holds, under the checks that
+    /// make a directory or a pack an argosy at all (the hard failures of
+    /// [`Argosy::open`]). `location` names the bundle in errors. Lets a reader
+    /// that holds a pack learn what it is without opening the bundle twice.
+    pub(crate) fn read_manifest(files: &impl BundleFiles, location: &Path) -> Result<Manifest> {
         let not_a_manifest = |reason: String| {
             NotAnArgosySnafu {
-                path: location.clone(),
+                path: location.to_path_buf(),
                 reason,
             }
             .fail()
         };
-        let Some(bytes) = source.read(Path::new(MANIFEST))? else {
+        let Some(bytes) = files.read(Path::new(MANIFEST))? else {
             return not_a_manifest("no `argosy.md` manifest at the bundle root (STR-2)".into());
         };
         let concept = Concept::from_bytes(&bytes, MANIFEST)?;
@@ -125,14 +134,13 @@ impl Argosy {
 
         // Manifest-field errors hard-fail as `NotAnArgosy` so callers classify
         // "not an argosy" by one variant; they still surface via `validate()`.
-        let manifest = Manifest::parse(&concept).map_err(|e| {
+        Manifest::parse(&concept).map_err(|e| {
             NotAnArgosySnafu {
-                path: location,
+                path: location.to_path_buf(),
                 reason: e.to_string(),
             }
             .build()
-        })?;
-        Ok(Self { source, manifest })
+        })
     }
 
     /// Validates the bundle rooted at `path`.

@@ -3,7 +3,6 @@
 
 mod chunk;
 mod eval;
-mod reconcile;
 mod sanitize;
 mod search;
 
@@ -17,7 +16,6 @@ use tempfile::TempDir;
 use super::*;
 use crate::concept::Concept;
 use crate::context::ProjectContext;
-use crate::error::Error;
 
 // --- Test doubles ---
 
@@ -127,7 +125,7 @@ impl EmbeddingProvider for MockEmbedder {
     }
 }
 
-/// HashMap-backed store with brute-force cosine search and assertion bookkeeping.
+/// HashMap-backed store with brute-force cosine search.
 ///
 /// Implements the filter-then-truncate contract the sqlite backend must match.
 pub(crate) struct MemStore {
@@ -135,8 +133,6 @@ pub(crate) struct MemStore {
     dimensions: Option<usize>,
     /// Keyed by concept plus chunk ordinal, so multi-chunk concepts keep every passage.
     units: HashMap<(QualifiedConceptId, u32), EmbeddingUnit>,
-    clears: usize,
-    removals: Vec<QualifiedConceptId>,
 }
 
 impl MemStore {
@@ -145,40 +141,6 @@ impl MemStore {
             model_id: None,
             dimensions: None,
             units: HashMap::new(),
-            clears: 0,
-            removals: Vec::new(),
-        }
-    }
-
-    /// Pretends the store's contents were embedded at `dims` wide (the model-switch guard).
-    pub(crate) fn with_recorded_dimensions(mut self, dims: usize) -> Self {
-        self.dimensions = Some(dims);
-        self
-    }
-
-    /// Simulates a store holding vectors whose recorded width was lost.
-    pub(crate) fn forget_dimensions_but_keep_units(&mut self) {
-        self.dimensions = None;
-        if self.units.is_empty() {
-            let qid = QualifiedConceptId {
-                argosy: "local".into(),
-                namespace: Namespace::Document,
-                id: "document/arch.md".parse().unwrap(),
-            };
-            self.units.insert(
-                (qid.clone(), 0),
-                EmbeddingUnit {
-                    concept: qid,
-                    vector: vec![0.0; 128],
-                    text_hash: String::new(),
-                    chunk_ordinal: 0,
-                    meta: UnitMeta::default(),
-                    heading_path: String::new(),
-                    start_line: 0,
-                    end_line: 0,
-                    passage: String::new(),
-                },
-            );
         }
     }
 }
@@ -215,7 +177,6 @@ impl VectorStore for MemStore {
     }
 
     fn remove_concept(&mut self, concept: &QualifiedConceptId) -> Result<()> {
-        self.removals.push(concept.clone());
         self.units.retain(|(qid, _), _| qid != concept);
         Ok(())
     }
@@ -232,7 +193,6 @@ impl VectorStore for MemStore {
         self.units.clear();
         self.model_id = None;
         self.dimensions = None;
-        self.clears += 1;
         Ok(())
     }
 
