@@ -96,14 +96,7 @@ fn read_argosys_resource_reports_a_tampered_import_as_excluded() {
 #[test]
 fn read_argosy_index_reads_the_root_index_md() {
     let mut rig = rig();
-    let local_root = rig
-        .state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .root()
-        .to_path_buf();
+    let local_root = rig.local_root();
     fs::write(local_root.join("index.md"), "# Index\n\n- memory/gotchas\n").unwrap();
 
     let body = rig
@@ -204,14 +197,7 @@ fn list_resources_advertises_argosys_and_present_indexes() {
     // Neither bundle has a root index.md yet.
     assert!(!uris.iter().any(|u| u.ends_with("/_index")), "got {uris:?}");
 
-    let local_root = rig
-        .state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .root()
-        .to_path_buf();
+    let local_root = rig.local_root();
     fs::write(local_root.join("index.md"), "# Index\n").unwrap();
     let uris: Vec<String> = rig
         .state

@@ -1409,6 +1409,82 @@ fn a_reload_that_fails_leaves_the_engine_on_what_it_had() {
 }
 
 #[test]
+fn open_bundles_lists_local_first_with_names_origins_and_commits() {
+    let (scratch, local, _imported) = project();
+    let store = scratch.store();
+    let note = "---\ntype: Note\n---\nA note with no manifest above it.\n";
+    let headless = make_argosy("headless", &[("document/note.md", note)]);
+    fs::remove_file(headless.path().join("argosy.md")).unwrap();
+    imported(&store, "headless", &headless);
+    let global = make_argosy(
+        "global",
+        &[("document/g.md", "---\ntype: Note\n---\nGlobal.\n")],
+    );
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    store
+        .install_global("global", pinned(commit), pack_files(global.path()).unwrap())
+        .unwrap();
+    let mut engine = with_mock(&store);
+
+    let opened = engine.open_bundles().unwrap();
+    let pinned_commit = format!("{commit:0<40}");
+    assert_eq!(
+        opened
+            .iter()
+            .map(|bundle| {
+                (
+                    bundle.name.as_str(),
+                    bundle.origin,
+                    bundle.commit.as_deref().map(str::to_string),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("local", Origin::Local, None),
+            ("vendor", Origin::Project, Some("0".repeat(40))),
+            ("global", Origin::Global, Some(pinned_commit)),
+        ]
+    );
+    assert_eq!(
+        opened[0].argosy.read("memory/gotchas.md").unwrap(),
+        Some(fs::read(local.path().join("memory/gotchas.md")).unwrap()),
+        "the local bundle reads through its own handle"
+    );
+    assert!(
+        opened[0].argosy.root().is_none(),
+        "opened from a pack, not a directory"
+    );
+    assert_eq!(engine.slug(), SLUG);
+    assert_eq!(
+        engine.store().project_dir(SLUG).unwrap(),
+        store.project_dir(SLUG).unwrap()
+    );
+    assert_eq!(engine.excluded().len(), 1);
+    assert_eq!(engine.excluded()[0].name, "headless");
+    assert!(
+        opened.iter().all(|bundle| bundle.name != "headless"),
+        "an excluded bundle is absent"
+    );
+
+    // A write elsewhere is seen on the next call.
+    store
+        .commit_local_edits(
+            SLUG,
+            vec![put(
+                "document/later.md",
+                "---\ntype: Note\n---\nLater.\n",
+                Expect::Absent,
+            )],
+        )
+        .unwrap();
+    let opened = engine.open_bundles().unwrap();
+    assert_eq!(
+        opened[0].argosy.read("document/later.md").unwrap(),
+        Some(b"---\ntype: Note\n---\nLater.\n".to_vec())
+    );
+}
+
+#[test]
 fn a_bundle_that_will_not_open_is_excluded_until_a_reload_opens_it_or_it_leaves() {
     let (scratch, _local, _imported) = project();
     let store = scratch.store();

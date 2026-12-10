@@ -1,18 +1,23 @@
 //! The sync, unit-testable handlers behind every tool: one
 //! [`ProjectSession`] per opened project, cached by [`McpState`].
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bundle::Namespace;
 use crate::concept::{Concept, ConceptId};
-use crate::context::{ProjectContext, QualifiedConceptId};
+use crate::context::QualifiedConceptId;
 use crate::error::{Error, Result};
 use crate::index::{EmbeddingProvider, Filter, Index, Query, VectorStore};
-use crate::local::{LocalArgosy, PromotionTarget};
+use crate::local::{Deleted, Promotion, PromotionTarget, StoredArgosy, Written, file_path};
+use crate::store::{Digest, Expect, ProjectEngine};
 use crate::trust::{Origin, TrustPolicy};
+
+#[cfg(feature = "code-tools")]
+use crate::codetools::review::ReviewRuleSet;
 
 #[cfg(feature = "decision")]
 use crate::decision::{
@@ -22,8 +27,8 @@ use crate::decision::{
 #[cfg(feature = "decision")]
 use super::params::AskParams;
 use super::params::{
-    GetSkillParams, ListSkillsParams, PromoteParams, PromoteTarget, ReadParams, ReadPathParams,
-    RulesParams, SearchParams, WriteParams, concept_id, parse_concept,
+    DeleteParams, GetSkillParams, ListSkillsParams, PromoteParams, PromoteTarget, ReadParams,
+    ReadPathParams, RulesParams, SearchParams, WriteParams, concept_id, parse_concept,
 };
 use super::reports::{
     ArgosyInfo, ArgosysReport, ConceptContent, ExcludedArgosy, LineRange, PromoteReport,
@@ -36,19 +41,84 @@ use super::{
     ARGOSY_INDEX_SUFFIX, ARGOSYS_URI, CATALOG_URI, DEFAULT_MAX_PROJECT_SESSIONS,
     DEFAULT_PROJECT_TTL, UNVERIFIED,
 };
+use crate::context::{Opened, ProjectContext};
 
 /// One opened project: its argosy set and index, kept reconciled so writes and deletes
 /// are immediately visible to search.
+///
+/// The project is held one of two ways, privately: as directories with an
+/// [`Index`], or as a project the store holds, with a [`ProjectEngine`].
+/// Every tool reads and writes through the same surface either way.
 pub struct ProjectSession<P: EmbeddingProvider, S: VectorStore> {
-    /// The active argosys: one local (writable) plus imported (read-only).
-    pub context: ProjectContext,
-    /// The hybrid index backing `search`/`search_rules`.
-    pub index: Index<P, S>,
+    backing: Backing<P, S>,
+    /// What this session last read or wrote, by file path: the digest a
+    /// write without `expected_digest` still refuses to overwrite.
+    digests: RefCell<Digests>,
     /// The hit count when a search tool call omits `k`.
     pub default_k: usize,
     /// The maximum tier each imported argosy may carry; empty reads every import as
     /// `unverified`.
     pub trust: TrustPolicy,
+}
+
+/// How a session holds its project.
+enum Backing<P: EmbeddingProvider, S: VectorStore> {
+    /// Argosys in directories, indexed by [`Index`].
+    Directory {
+        context: Box<ProjectContext>,
+        index: Box<Index<P, S>>,
+    },
+    /// Argosys in the store, indexed by [`ProjectEngine`]. The engine moves
+    /// on every call (it refreshes), so it sits in a `RefCell`: the tools'
+    /// signatures stay `&self`.
+    Store {
+        engine: RefCell<Box<ProjectEngine<P>>>,
+        local: StoredArgosy,
+    },
+}
+
+/// The digests a session remembers, by file path, in insertion order.
+#[derive(Debug, Default)]
+struct Digests {
+    remembered: HashMap<String, Digest>,
+    order: VecDeque<String>,
+}
+
+/// Past this many remembered paths, the oldest is forgotten. A session is
+/// per project and expires after 30 minutes idle, so insertion order is
+/// enough; nothing is gained from recency.
+const REMEMBERED_DIGESTS: usize = 4_096;
+
+impl Digests {
+    fn get(&self, path: &str) -> Option<Digest> {
+        self.remembered.get(path).copied()
+    }
+
+    fn remember(&mut self, path: String, digest: Digest) {
+        // A path read again keeps its place: what goes first is what was
+        // read first, not what was read least.
+        if !self.remembered.contains_key(&path) {
+            self.order.push_back(path.clone());
+        }
+        self.remembered.insert(path, digest);
+        while self.remembered.len() > REMEMBERED_DIGESTS {
+            // A path forgotten by a delete is no longer in the map; it may
+            // still sit in the order, so pop until a live one goes.
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.remembered.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        if self.order.len() > 2 * REMEMBERED_DIGESTS {
+            self.order.retain(|path| self.remembered.contains_key(path));
+        }
+    }
+
+    fn forget(&mut self, path: &str) {
+        self.remembered.remove(path);
+    }
 }
 
 /// Opens the [`ProjectSession`] for a project root.
@@ -97,11 +167,33 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
     /// A session over an already-opened context and index.
     pub fn new(context: ProjectContext, index: Index<P, S>) -> Self {
         Self {
-            context,
-            index,
+            backing: Backing::Directory {
+                context: Box::new(context),
+                index: Box::new(index),
+            },
+            digests: RefCell::default(),
             default_k: super::DEFAULT_K,
             trust: TrustPolicy::new(),
         }
+    }
+
+    /// A session over a project the store holds.
+    ///
+    /// Does not index: a factory that wants a warm index calls
+    /// [`ProjectEngine::ensure_indexed`] first, as [`Index::reconcile`] does
+    /// for [`ProjectSession::new`]. The project must have a local bundle
+    /// that opens as an argosy, as `ProjectContext::open_project` requires.
+    pub fn on_store(engine: ProjectEngine<P>) -> Result<Self> {
+        let local = StoredArgosy::open(engine.store(), engine.slug())?;
+        Ok(Self {
+            backing: Backing::Store {
+                engine: RefCell::new(Box::new(engine)),
+                local,
+            },
+            digests: RefCell::default(),
+            default_k: super::DEFAULT_K,
+            trust: TrustPolicy::new(),
+        })
     }
 
     /// Overrides the default hit count for search tools.
@@ -116,57 +208,68 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
         self
     }
 
+    /// The project's styleguide rules as review grounding, from whichever
+    /// way the session holds its argosys.
+    #[cfg(feature = "code-tools")]
+    pub fn review_rules(&self) -> Result<ReviewRuleSet> {
+        ReviewRuleSet::from_opened(&self.backing.opened()?, &self.trust)
+    }
+
     /// The effective trust tier of a concept: verbatim for the local book, capped for imports.
-    fn verified_tier(&self, name: &str, concept: &Concept) -> String {
-        let (_, origin) = self.origin_of(name);
+    fn verified_tier(&self, opened: &Opened<'_>, name: &str, concept: &Concept) -> String {
+        let (_, origin) = Self::origin_of(opened, name);
         self.trust.effective_for(origin, name, concept)
     }
 
     /// The kind of argosy `name` is, as the wire spelling and the trust policy's [`Origin`].
     ///
     /// An unknown name reads as imported.
-    fn origin_of(&self, name: &str) -> (&'static str, Origin) {
-        match self.context.argosy_named(name) {
-            Some(crate::context::ArgosyRef::Local(_)) => ("local", Origin::Local),
-            Some(crate::context::ArgosyRef::Imported(_)) | None => ("imported", Origin::Imported),
+    fn origin_of(opened: &Opened<'_>, name: &str) -> (&'static str, Origin) {
+        if opened.is_local(name) {
+            ("local", Origin::Local)
+        } else {
+            ("imported", Origin::Imported)
         }
     }
 
     /// The import's checkout commit for argosy `name`; `None` for the local book.
-    fn source_commit(&self, name: &str) -> Option<String> {
-        self.context.import_commit(name).map(str::to_string)
+    fn source_commit(opened: &Opened<'_>, name: &str) -> Option<String> {
+        opened.import_commit(name).map(str::to_string)
     }
 
-    /// Re-reconciles the index with disk after a mutation.
-    ///
-    /// The write already succeeded, so a failure is reported as `index_error`, never fatal.
-    fn reindex(&mut self) -> std::result::Result<(), String> {
-        self.index
-            .reconcile(&self.context)
-            .map(|_| ())
-            .map_err(|err| {
-                format!(
-                    "{err:#}; the change is on disk but not yet indexed — \
-                     retry after fixing (e.g. run `argosy index build`)"
-                )
-            })
+    /// The local bundle's manifest name, for the URIs writes and reads report.
+    fn local_name(&self) -> Result<String> {
+        self.backing.local_name()
+    }
+
+    /// The expectation a write or delete of `path` must meet: the digest
+    /// the caller sends, else the one this session last read or wrote there,
+    /// else none.
+    fn expectation(&self, path: &str, expected: Option<&str>) -> Result<Expect> {
+        match expected {
+            Some(text) => Ok(Expect::Is(parse_digest(text)?)),
+            None => Ok(self
+                .digests
+                .borrow()
+                .get(path)
+                .map_or(Expect::Any, Expect::Is)),
+        }
     }
 
     /// One index hit as the wire shape, tagged with its provenance and matched passage.
     ///
     /// A hit whose concept was deleted mid-flight keeps its index facets with the floor
     /// trust tier rather than failing the whole search.
-    fn hit_out(&self, hit: crate::index::SearchHit) -> SearchHitOut {
+    fn hit_out(&self, opened: &Opened<'_>, hit: crate::index::SearchHit) -> SearchHitOut {
         let uri = hit.concept.to_uri();
         let argosy = hit.concept.argosy;
-        let (kind, _) = self.origin_of(&argosy);
-        let trust = self
-            .context
+        let (kind, _) = Self::origin_of(opened, &argosy);
+        let trust = opened
             .read_uri(&uri)
             .ok()
-            .map(|c| self.verified_tier(&argosy, &c))
+            .map(|c| self.verified_tier(opened, &argosy, &c))
             .unwrap_or_else(|| UNVERIFIED.to_string());
-        let source_commit = self.source_commit(&argosy);
+        let source_commit = Self::source_commit(opened, &argosy);
         // Long passages must not blow up the tool result; the line range lets `read` expand.
         let passage = cap_chars(&hit.passage, MAX_PASSAGE_CHARS);
         // Imported passages get the same untrusted-content delimiters as full bodies (SEC-1).
@@ -239,9 +342,10 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             k: params.k.unwrap_or(self.default_k),
             filter,
         };
-        let hits = self.index.search(&self.context, &query)?;
+        let hits = self.backing.search_hits(&query)?;
+        let opened = self.backing.opened()?;
         Ok(SearchReport {
-            hits: hits.into_iter().map(|h| self.hit_out(h)).collect(),
+            hits: hits.into_iter().map(|h| self.hit_out(&opened, h)).collect(),
         })
     }
 
@@ -267,9 +371,10 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
         let mut seen = std::collections::HashSet::new();
         report.hits.retain(|hit| seen.insert(hit.uri.clone()));
         report.hits.truncate(k);
+        let opened = self.backing.opened()?;
         for hit in &mut report.hits {
             // A hit whose concept was deleted mid-flight keeps its facets, without examples.
-            let Ok(concept) = self.context.read_uri(&hit.uri) else {
+            let Ok(concept) = opened.read_uri(&hit.uri) else {
                 continue;
             };
             let Ok(id) = hit.concept_id.parse() else {
@@ -314,13 +419,14 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             k,
             filter: Filter::default(),
         };
-        let hits = self.index.search(&self.context, &query)?;
+        let hits = self.backing.search_hits(&query)?;
+        let opened = self.backing.opened()?;
         // The endpoint asks "which document answers", so collapse to the best-ranked
         // passage per concept; otherwise one long document crowds out the candidate set.
         let mut seen = std::collections::HashSet::new();
         let candidates: Vec<SearchHitOut> = hits
             .into_iter()
-            .map(|h| self.hit_out(h))
+            .map(|h| self.hit_out(&opened, h))
             .filter(|h| seen.insert(h.uri.clone()))
             .collect();
 
@@ -418,8 +524,8 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
     /// Every skill across all active argosys, shadowed ones annotated, each with origin
     /// and trust tier.
     pub fn list_skills(&self, _params: ListSkillsParams) -> Result<SkillsReport> {
-        let skills = self
-            .context
+        let opened = self.backing.opened()?;
+        let skills = opened
             .list_skills()?
             .into_iter()
             .map(|listing| {
@@ -428,16 +534,15 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                     namespace: Namespace::Skill,
                     id: listing.skill.entry_point.clone(),
                 };
-                let verified = self
-                    .context
+                let verified = opened
                     .resolve(&qid)
-                    .map(|c| self.verified_tier(&listing.argosy, &c))
+                    .map(|c| self.verified_tier(&opened, &listing.argosy, &c))
                     .unwrap_or_else(|_| UNVERIFIED.to_string());
-                let (kind, _) = self.origin_of(&listing.argosy);
+                let (kind, _) = Self::origin_of(&opened, &listing.argosy);
                 SkillOut {
                     name: listing.skill.name,
-                    argosy: listing.argosy,
                     uri: qid.to_uri(),
+                    argosy: listing.argosy,
                     description: listing.skill.description,
                     shadowed: listing.shadowed,
                     kind,
@@ -450,7 +555,8 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
 
     /// One skill by name, resolved by precedence across argosies, with its entry-point content.
     pub fn skill(&self, params: GetSkillParams) -> Result<SkillContent> {
-        let Some(listing) = self.context.resolve_skill(&params.name)? else {
+        let opened = self.backing.opened()?;
+        let Some(listing) = opened.resolve_skill(&params.name)? else {
             return Err(Error::ConceptNotFound {
                 id: params.name.parse()?,
             });
@@ -460,9 +566,16 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             namespace: Namespace::Skill,
             id: listing.skill.entry_point.clone(),
         };
-        let concept = self.context.resolve(&qid)?;
-        let verified = self.verified_tier(&listing.argosy, &concept);
-        let (kind, _) = self.origin_of(&listing.argosy);
+        let (concept, digest) = opened.resolve_with_digest(&qid)?;
+        let verified = self.verified_tier(&opened, &listing.argosy, &concept);
+        let (kind, _) = Self::origin_of(&opened, &listing.argosy);
+        // A read of the local book counts like any other: a later write to
+        // this entry point will not overwrite it unseen.
+        if kind == "local" {
+            self.digests
+                .borrow_mut()
+                .remember(file_path(&qid.id), digest);
+        }
         // An imported skill's body is instructions from a shared book: wrapped
         // as untrusted data (SEC-1), behind the client's confirmation policy (SEC-3).
         let content = if kind == "imported" {
@@ -491,13 +604,20 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
 
     /// Direct read of a concept in the local argosy by bundle-relative path (any namespace).
     pub fn read_memory(&self, params: ReadPathParams) -> Result<UriContent> {
-        let name = self.context.local().manifest().name().to_string();
+        let name = self.local_name()?;
         let uri = format!("argosy://{name}/{}", params.path);
-        let concept = self.context.read_uri(&uri)?;
+        let opened = self.backing.opened()?;
+        let (concept, digest) = opened.read_uri_with_digest(&uri)?;
+        // The read protects the next write: its digest is what an unmarked
+        // write of this path must still meet.
+        self.digests
+            .borrow_mut()
+            .remember(file_path(&concept_id(&params.path)?), digest);
         Ok(UriContent {
             uri,
             kind: "local",
-            trust: self.verified_tier(&name, &concept),
+            trust: self.verified_tier(&opened, &name, &concept),
+            digest: digest.to_string(),
             content: concept.to_string(),
         })
     }
@@ -505,24 +625,28 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
     /// Direct read of a concept from any active argosy by bundle-relative path.
     ///
     /// `start_line`/`end_line` slice the *body* (frontmatter excluded, 1-based); a ranged
-    /// read returns the body slice alone, tagged with the range it covers.
+    /// read returns the body slice alone, tagged with the range it covers. The `digest`
+    /// is the whole document's, ranged or not.
     pub fn read_concept(&self, params: ReadParams) -> Result<ConceptContent> {
+        let id = concept_id(&params.path)?;
+        let opened = self.backing.opened()?;
         let (name, kind) = match params.argosy.as_deref() {
-            None => (self.context.local().manifest().name().to_string(), "local"),
-            Some(name) => match self.context.argosy_named(name) {
-                Some(crate::context::ArgosyRef::Local(_)) => (name.to_string(), "local"),
-                Some(crate::context::ArgosyRef::Imported(_)) => (name.to_string(), "imported"),
-                None => {
-                    return Err(Error::UnknownArgosy {
-                        name: name.to_string(),
-                    });
-                }
-            },
+            None => (self.local_name()?, "local"),
+            Some(name) if opened.is_local(name) => (name.to_string(), "local"),
+            Some(name) if opened.argosy_named(name).is_some() => (name.to_string(), "imported"),
+            Some(name) => {
+                return Err(Error::UnknownArgosy {
+                    name: name.to_string(),
+                });
+            }
         };
         let uri = format!("argosy://{name}/{}", params.path);
-        let concept = self.context.read_uri(&uri)?;
-        let trust = self.verified_tier(&name, &concept);
-        let source_commit = self.source_commit(&name);
+        let (concept, digest) = opened.read_uri_with_digest(&uri)?;
+        let trust = self.verified_tier(&opened, &name, &concept);
+        let source_commit = Self::source_commit(&opened, &name);
+        if kind == "local" {
+            self.digests.borrow_mut().remember(file_path(&id), digest);
+        }
         let (raw, lines) = match slice_body(&concept, params.start_line, params.end_line)? {
             Some((slice, range)) => (slice, Some(range)),
             None => (concept.to_string(), None),
@@ -539,82 +663,118 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             kind,
             trust,
             source_commit,
+            digest: digest.to_string(),
             content,
             lines,
         })
     }
 
-    /// Writes a memory concept to the local argosy and reconciles the index.
+    /// Writes a memory concept to the local argosy and indexes it.
     ///
     /// A missing or empty frontmatter `type` is auto-filled as `type: Memory`; overwrites
-    /// report `action: "updated"`.
+    /// report `action: "updated"`. An edit to a document changed since this session
+    /// read it is refused with [`Error::EditConflict`] rather than overwriting.
     pub fn write_memory(&mut self, params: WriteParams) -> Result<WriteReport> {
-        self.write_ns(params, LocalArgosy::write_memory)
+        self.write_ns(params, Namespace::Memory)
     }
 
     /// Deletes a memory concept from the local argosy and reconciles the index.
-    pub fn delete_memory(&mut self, params: ReadPathParams) -> Result<WriteReport> {
-        self.delete_ns(params, LocalArgosy::delete_memory)
+    pub fn delete_memory(&mut self, params: DeleteParams) -> Result<WriteReport> {
+        self.delete_ns(params, Namespace::Memory)
     }
 
     /// Writes a styleguide rule to the local argosy and reconciles the index.
     ///
     /// Rule content is validated before anything touches disk.
     pub fn write_rule(&mut self, params: WriteParams) -> Result<WriteReport> {
-        self.write_ns(params, LocalArgosy::write_rule)
+        self.write_ns(params, Namespace::Styleguide)
     }
 
     /// Deletes a styleguide rule from the local argosy and reconciles the index.
-    pub fn delete_rule(&mut self, params: ReadPathParams) -> Result<WriteReport> {
-        self.delete_ns(params, LocalArgosy::delete_rule)
+    pub fn delete_rule(&mut self, params: DeleteParams) -> Result<WriteReport> {
+        self.delete_ns(params, Namespace::Styleguide)
     }
 
     /// Writes a document concept to the local argosy and reconciles the index.
     ///
     /// Overwrites report `action: "updated"`.
     pub fn write_document(&mut self, params: WriteParams) -> Result<WriteReport> {
-        self.write_ns(params, LocalArgosy::write_document)
+        self.write_ns(params, Namespace::Document)
     }
 
     /// Deletes a document concept from the local argosy and reconciles the index.
-    pub fn delete_document(&mut self, params: ReadPathParams) -> Result<WriteReport> {
-        self.delete_ns(params, LocalArgosy::delete_document)
+    pub fn delete_document(&mut self, params: DeleteParams) -> Result<WriteReport> {
+        self.delete_ns(params, Namespace::Document)
     }
 
-    /// The shared write path behind the three write tools; only the [`LocalArgosy`] method varies.
-    fn write_ns(
-        &mut self,
-        params: WriteParams,
-        write: impl FnOnce(&LocalArgosy, &ConceptId, &Concept) -> Result<PathBuf>,
-    ) -> Result<WriteReport> {
+    /// The shared write path behind the three write tools; only the namespace varies.
+    fn write_ns(&mut self, params: WriteParams, namespace: Namespace) -> Result<WriteReport> {
         let id = concept_id(&params.path)?;
         let concept = parse_concept(&params.content)?;
-        let existed = self.existed(&id);
-        write(self.context.local(), &id, &concept)?;
-        let action = if existed { "updated" } else { "created" };
-        Ok(self.written_report(action, params.path, &id))
+        let file = file_path(&id);
+        let expect = self.expectation(&file, params.expected_digest.as_deref())?;
+        let written = match self.backing.write_local(namespace, &id, &concept, expect) {
+            Ok(written) => written,
+            Err(error @ Error::EditConflictGone { .. }) => {
+                // Nothing is left to protect: a retry recreates the note, and the
+                // deleted version stays in history.
+                self.digests.borrow_mut().forget(&file);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        // A successful write reports its digest; a client can edit again without a read.
+        self.digests
+            .borrow_mut()
+            .remember(written.path.clone(), written.digest);
+        let action = if written.created {
+            "created"
+        } else {
+            "updated"
+        };
+        let name = self.local_name()?;
+        let index_result = self.backing.reindex(&name);
+        Ok(WriteReport {
+            action,
+            uri: format!("argosy://{name}/{}", params.path),
+            bytes: Some(written.bytes),
+            digest: Some(written.digest.to_string()),
+            indexed: index_result.is_ok(),
+            index_error: index_result.err(),
+        })
     }
 
-    /// The shared delete path behind the three delete tools; see
-    /// [`ProjectSession::write_ns`].
-    fn delete_ns(
-        &mut self,
-        params: ReadPathParams,
-        delete: impl FnOnce(&LocalArgosy, &ConceptId) -> Result<()>,
-    ) -> Result<WriteReport> {
+    /// The shared delete path behind the three delete tools; see [`Self::write_ns`].
+    fn delete_ns(&mut self, params: DeleteParams, namespace: Namespace) -> Result<WriteReport> {
         let id = concept_id(&params.path)?;
-        delete(self.context.local(), &id)?;
-        Ok(self.deleted_report(params.path))
-    }
-
-    /// True iff a concept file already exists at `id`.
-    fn existed(&self, id: &ConceptId) -> bool {
-        self.context.local().is_file(id.to_relative_path())
+        let file = file_path(&id);
+        let expect = self.expectation(&file, params.expected_digest.as_deref())?;
+        match self.backing.delete_local(namespace, &id, expect) {
+            Ok(_) => {}
+            Err(error @ Error::EditConflictGone { .. }) => {
+                self.digests.borrow_mut().forget(&file);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+        self.digests.borrow_mut().forget(&file);
+        let name = self.local_name()?;
+        let index_result = self.backing.reindex(&name);
+        Ok(WriteReport {
+            action: "deleted",
+            uri: format!("argosy://{name}/{}", params.path),
+            bytes: None,
+            digest: None,
+            indexed: index_result.is_ok(),
+            index_error: index_result.err(),
+        })
     }
 
     /// Promotes a memory concept to a curated target and reconciles the index.
     ///
-    /// The report carries the untouched source and the drafted concept for client confirmation.
+    /// The report carries the source as it stands and the concept drafted from that
+    /// same version for client confirmation; a source changed since this session read
+    /// it is refused rather than drafted from under the caller.
     pub fn promote(&mut self, params: PromoteParams) -> Result<PromoteReport> {
         let source = concept_id(&params.source_path)?;
         let new_id = concept_id(&params.new_path)?;
@@ -622,20 +782,33 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
             PromoteTarget::Document => PromotionTarget::Document,
             PromoteTarget::StyleguideRule => PromotionTarget::StyleguideRule,
         };
-        let name = self.context.local().manifest().name().to_string();
-        let source_content = self
-            .context
-            .read_uri(&format!("argosy://{name}/{}", params.source_path))?
-            .to_string();
-        let promotion = self.context.local().promote_memory(
+        let name = self.local_name()?;
+        let source_uri = format!("argosy://{name}/{}", params.source_path);
+        let (source_content, source_digest) = {
+            let opened = self.backing.opened()?;
+            let (concept, digest) = opened.read_uri_with_digest(&source_uri)?;
+            (concept.to_string(), digest)
+        };
+        // The read above is what the report shows: the draft must come from it.
+        self.digests
+            .borrow_mut()
+            .remember(file_path(&source), source_digest);
+        let expect = Expect::Is(source_digest);
+        let promotion = self.backing.promote_local(
             &source,
             target,
             &new_id,
             params.description.as_deref(),
+            expect,
         )?;
-        let index_result = self.reindex();
+        // The target is written: a following write of it is protected like any other.
+        self.digests.borrow_mut().remember(
+            file_path(&new_id),
+            Digest::of(promotion.drafted.to_string().as_bytes()),
+        );
+        let index_result = self.backing.reindex(&name);
         Ok(PromoteReport {
-            source_uri: format!("argosy://{name}/{}", params.source_path),
+            source_uri,
             source_content,
             target: match params.target {
                 PromoteTarget::Document => "document",
@@ -648,53 +821,19 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
         })
     }
 
-    fn written_report(
-        &mut self,
-        action: &'static str,
-        path: String,
-        id: &ConceptId,
-    ) -> WriteReport {
-        let index_result = self.reindex();
-        // The file's real size, not the input's — the library may transform the concept.
-        let bytes = self
-            .context
-            .local()
-            .read(id.to_relative_path())
-            .ok()
-            .flatten()
-            .map(|content| content.len() as u64);
-        WriteReport {
-            action,
-            uri: format!("argosy://{}/{path}", self.context.local().manifest().name()),
-            bytes,
-            indexed: index_result.is_ok(),
-            index_error: index_result.err(),
-        }
-    }
-
-    fn deleted_report(&mut self, path: String) -> WriteReport {
-        let index_result = self.reindex();
-        WriteReport {
-            action: "deleted",
-            uri: format!("argosy://{}/{path}", self.context.local().manifest().name()),
-            bytes: None,
-            indexed: index_result.is_ok(),
-            index_error: index_result.err(),
-        }
-    }
-
     /// Reads an `argosy://` resource: any concept in any active argosy, plus the
     /// pseudo-resources [`ARGOSYS_URI`] and `argosy://<name>/_index`.
     pub fn read_resource(&self, uri: &str) -> Result<ResourceBody> {
         if uri == ARGOSYS_URI {
-            let infos = self.argosy_infos();
+            let opened = self.backing.opened()?;
+            let infos = self.argosy_infos(&opened);
             let excluded = self
-                .context
-                .excluded_imports()
-                .iter()
+                .backing
+                .excluded()
+                .into_iter()
                 .map(|e| ExcludedArgosy {
-                    name: e.name.clone(),
-                    reason: e.reason.clone(),
+                    name: e.name,
+                    reason: e.reason,
                 })
                 .collect();
             let text = serde_json::to_string_pretty(&ArgosysReport {
@@ -716,32 +855,32 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
         {
             return self.read_argosy_index(name, uri);
         }
-        let concept = self.context.read_uri(uri)?;
-        let qid = QualifiedConceptId::from_uri(uri).ok();
+        let opened = self.backing.opened()?;
+        let qid = QualifiedConceptId::from_uri(uri)?;
+        let (concept, digest) = opened.read_uri_with_digest(uri)?;
         // Same provenance tagging and delimiters as the tool reads — the rawest channel
         // an imported book has.
-        let (text, meta) = match &qid {
-            Some(q) => {
-                let (kind, _) = self.origin_of(&q.argosy);
-                let trust = self.verified_tier(&q.argosy, &concept);
-                let text = if kind == "imported" {
-                    untrusted_wrap(uri, &q.argosy, &trust, &concept.to_string())
-                } else {
-                    concept.to_string()
-                };
-                (
-                    text,
-                    Some(identity_meta(
-                        &q.argosy,
-                        q.namespace.as_dir_name(),
-                        &q.id.to_string(),
-                        kind,
-                        &trust,
-                    )),
-                )
-            }
-            None => (concept.to_string(), None),
+        let kind = Self::origin_of(&opened, &qid.argosy).0;
+        if kind == "local" {
+            // A read through the protocol protects the next write like a tool read.
+            self.digests
+                .borrow_mut()
+                .remember(file_path(&qid.id), digest);
+        }
+        let trust = self.verified_tier(&opened, &qid.argosy, &concept);
+        let text = if kind == "imported" {
+            untrusted_wrap(uri, &qid.argosy, &trust, &concept.to_string())
+        } else {
+            concept.to_string()
         };
+        let meta = Some(identity_meta(
+            &qid.argosy,
+            qid.namespace.as_dir_name(),
+            &qid.id.to_string(),
+            kind,
+            &trust,
+            &digest,
+        ));
         Ok(ResourceBody {
             uri: uri.to_string(),
             text,
@@ -751,14 +890,15 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
     }
 
     fn read_argosy_index(&self, name: &str, uri: &str) -> Result<ResourceBody> {
-        let Some(argosy_ref) = self.context.argosy_named(name) else {
+        let opened = self.backing.opened()?;
+        let Some(argosy) = opened.argosy_named(name) else {
             return Err(Error::UnknownArgosy {
                 name: name.to_string(),
             });
         };
-        let writable = matches!(argosy_ref, crate::context::ArgosyRef::Local(_));
+        let writable = opened.is_local(name);
         // Like the walk, reads never follow symlinks: a symlinked root index.md is invisible.
-        let Some(bytes) = argosy_ref.argosy().read("index.md")? else {
+        let Some(bytes) = argosy.read("index.md")? else {
             return Err(Error::ConceptNotFound {
                 id: format!("{name}/index").parse()?,
             });
@@ -794,11 +934,11 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
                 mime: "text/markdown",
             },
         ];
-        for info in self.argosy_infos() {
-            let index_path = self
-                .context
+        let opened = self.backing.opened()?;
+        for info in self.argosy_infos(&opened) {
+            let index_path = opened
                 .argosy_named(&info.name)
-                .is_some_and(|r| r.argosy().is_file("index.md"));
+                .is_some_and(|argosy| argosy.is_file("index.md"));
             if index_path {
                 resources.push(ResourceDescriptor {
                     uri: format!("argosy://{}{ARGOSY_INDEX_SUFFIX}", info.name),
@@ -814,31 +954,211 @@ impl<P: EmbeddingProvider, S: VectorStore> ProjectSession<P, S> {
         Ok(resources)
     }
 
-    fn argosy_infos(&self) -> Vec<ArgosyInfo> {
-        let local = self.context.local();
-        let mut infos = vec![ArgosyInfo {
-            name: local.manifest().name().to_string(),
-            argosy_version: local.manifest().argosy_version().to_string(),
-            okf_version: local.manifest().okf_version().map(str::to_string),
-            kind: "local",
-            // No argosy-level cap locally: each concept relays its own `verified` claim.
-            trust: None,
-            source_commit: None,
-        }];
-        for imported in self.context.imported() {
-            let name = imported.manifest().name();
+    fn argosy_infos(&self, opened: &Opened<'_>) -> Vec<ArgosyInfo> {
+        let mut infos = Vec::new();
+        if let Some(local) = opened.local() {
+            let manifest = local.manifest();
+            infos.push(ArgosyInfo {
+                name: manifest.name().to_string(),
+                argosy_version: manifest.argosy_version().to_string(),
+                okf_version: manifest.okf_version().map(str::to_string),
+                kind: "local",
+                // No argosy-level cap locally: each concept relays its own `verified` claim.
+                trust: None,
+                source_commit: None,
+            });
+        }
+        for (name, imported) in opened.imports() {
+            let manifest = imported.manifest();
             infos.push(ArgosyInfo {
                 name: name.to_string(),
-                argosy_version: imported.manifest().argosy_version().to_string(),
-                okf_version: imported.manifest().okf_version().map(str::to_string),
+                argosy_version: manifest.argosy_version().to_string(),
+                okf_version: manifest.okf_version().map(str::to_string),
                 kind: "imported",
                 // The argosy-level cap: every concept in this book is at or below this tier.
                 trust: Some(self.trust.cap(name).as_str().to_string()),
-                source_commit: self.source_commit(name),
+                source_commit: Self::source_commit(opened, name),
             });
         }
         infos
     }
+}
+
+/// What both ways of holding a project let the session do. Each is a short
+/// match; the digest protocol above them is written once.
+impl<P: EmbeddingProvider, S: VectorStore> Backing<P, S> {
+    /// The project's argosys, opened for reading. On the store this
+    /// refreshes first, so another process's change is seen.
+    fn opened(&self) -> Result<Opened<'_>> {
+        match self {
+            Self::Directory { context, .. } => Ok(context.opened()),
+            Self::Store { engine, .. } => Ok(Opened::Store(engine.borrow_mut().open_bundles()?)),
+        }
+    }
+
+    fn search_hits(&self, query: &Query) -> Result<Vec<crate::index::SearchHit>> {
+        match self {
+            Self::Directory { context, index } => index.search(context, query),
+            Self::Store { engine, .. } => engine.borrow_mut().search(query),
+        }
+    }
+
+    fn write_local(
+        &self,
+        namespace: Namespace,
+        id: &ConceptId,
+        concept: &Concept,
+        expect: Expect,
+    ) -> Result<Written> {
+        match self {
+            Self::Directory { context, .. } => context
+                .local()
+                .write_concept_expecting(namespace, id, concept, expect),
+            Self::Store { local, .. } => local.write_concept(namespace, id, concept, expect),
+        }
+    }
+
+    fn delete_local(
+        &self,
+        namespace: Namespace,
+        id: &ConceptId,
+        expect: Expect,
+    ) -> Result<Deleted> {
+        match self {
+            Self::Directory { context, .. } => context
+                .local()
+                .delete_concept_expecting(namespace, id, expect),
+            Self::Store { local, .. } => local.delete_concept(namespace, id, expect),
+        }
+    }
+
+    fn promote_local(
+        &self,
+        source: &ConceptId,
+        target: PromotionTarget,
+        new_id: &ConceptId,
+        description: Option<&str>,
+        expect: Expect,
+    ) -> Result<Promotion> {
+        match self {
+            Self::Directory { context, .. } => context.local().promote_memory_expecting(
+                source,
+                target,
+                new_id,
+                description,
+                expect,
+            ),
+            Self::Store { local, .. } => {
+                local.promote_memory(source, target, new_id, description, expect)
+            }
+        }
+    }
+
+    /// Brings the index in line with the content after a mutation. The write
+    /// already succeeded, so a failure is reported, never fatal.
+    ///
+    /// On the store the build takes only the build lock, so another session's
+    /// edit may commit meanwhile; the engine refreshes before each round, and
+    /// a round runs once more when the manifest moved under it, so the
+    /// newest version is what ends up indexed.
+    fn reindex(&mut self, local_name: &str) -> std::result::Result<(), String> {
+        match self {
+            Self::Directory { context, index } => {
+                index.reconcile(context).map(|_| ()).map_err(|err| {
+                    format!(
+                        "{err:#}; the change is on disk but not yet indexed — \
+                     retry after fixing (e.g. run `argosy index build`)"
+                    )
+                })
+            }
+            Self::Store { engine, .. } => {
+                const ROUNDS: usize = 3;
+                let trouble = |err: Error| {
+                    format!(
+                        "{err:#}; the change is committed but not yet indexed — \
+                         retry after fixing (e.g. run `argosy index build`)"
+                    )
+                };
+                let mut engine = engine.borrow_mut();
+                let mut report = None;
+                for _ in 0..ROUNDS {
+                    report = Some(engine.ensure_indexed(|_| {}).map_err(trouble)?);
+                    if !engine.refresh().map_err(trouble)? {
+                        break;
+                    }
+                }
+                let report = report.expect("a round ran");
+                if let Some(error) = report
+                    .errors
+                    .iter()
+                    .find(|error| error.bundle == local_name)
+                {
+                    return Err(format!(
+                        "{}; the change is committed but not yet indexed — \
+                         retry after fixing (e.g. run `argosy index build`)",
+                        error.reason
+                    ));
+                }
+                if report.lexical_only.iter().any(|left| left == local_name) {
+                    return Err(
+                        "the embedding model did not index the local bundle; the change is \
+                         committed and searchable by BM25, but not yet indexed — retry after \
+                         fixing (e.g. run `argosy index build`)"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The bundles that did not open, and why.
+    fn excluded(&self) -> Vec<ExcludedName> {
+        match self {
+            Self::Directory { context, .. } => context
+                .excluded_imports()
+                .iter()
+                .map(|e| ExcludedName {
+                    name: e.name.clone(),
+                    reason: e.reason.clone(),
+                })
+                .collect(),
+            Self::Store { engine, .. } => engine
+                .borrow()
+                .excluded()
+                .iter()
+                .map(|e| ExcludedName {
+                    name: e.name.clone(),
+                    reason: e.reason.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The local bundle's manifest name.
+    fn local_name(&self) -> Result<String> {
+        match self {
+            Self::Directory { context, .. } => Ok(context.local().manifest().name().to_string()),
+            Self::Store { local, .. } => local.name(),
+        }
+    }
+}
+
+/// A bundle refused at open, as `argosy://_argosys` reports it.
+struct ExcludedName {
+    name: String,
+    reason: String,
+}
+
+/// Parses the `expected_digest` a client sends: the 64 hex digits a read
+/// returned, or an argument error.
+fn parse_digest(text: &str) -> Result<Digest> {
+    text.trim().parse().map_err(|_| Error::Validation {
+        reason: format!(
+            "`expected_digest` must be the `digest` a read returned (64 hex digits), \
+                 got `{text}`"
+        ),
+    })
 }
 
 impl<P: EmbeddingProvider, S: VectorStore> McpState<P, S> {
@@ -1003,7 +1323,7 @@ impl<P: EmbeddingProvider, S: VectorStore> McpState<P, S> {
 
     /// Deletes a memory concept from the local argosy of the project named
     /// by `params.cwd`.
-    pub fn delete_memory(&mut self, params: ReadPathParams) -> Result<WriteReport> {
+    pub fn delete_memory(&mut self, params: DeleteParams) -> Result<WriteReport> {
         self.session(&params.cwd)?.delete_memory(params)
     }
 
@@ -1015,7 +1335,7 @@ impl<P: EmbeddingProvider, S: VectorStore> McpState<P, S> {
 
     /// Deletes a styleguide rule from the local argosy of the project
     /// named by `params.cwd`.
-    pub fn delete_rule(&mut self, params: ReadPathParams) -> Result<WriteReport> {
+    pub fn delete_rule(&mut self, params: DeleteParams) -> Result<WriteReport> {
         self.session(&params.cwd)?.delete_rule(params)
     }
 
@@ -1027,7 +1347,7 @@ impl<P: EmbeddingProvider, S: VectorStore> McpState<P, S> {
 
     /// Deletes a document concept from the local argosy of the project
     /// named by `params.cwd`.
-    pub fn delete_document(&mut self, params: ReadPathParams) -> Result<WriteReport> {
+    pub fn delete_document(&mut self, params: DeleteParams) -> Result<WriteReport> {
         self.session(&params.cwd)?.delete_document(params)
     }
 

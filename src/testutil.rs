@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use crate::bundle::Argosy;
 use crate::package::pack_files;
-use crate::store::{Edit, Expect, Pack, Store};
+use crate::store::{Edit, Expect, Pack, Store, StoreError};
 
 fn copy_dir_all(src: &Path, dst: &Path) {
     for entry in fs::read_dir(src).unwrap() {
@@ -47,7 +47,9 @@ pub(crate) fn pack_of(dir: &Path) -> (Pack, TempDir) {
             expect: Expect::Any,
         })
         .collect();
-    store.commit_local("test", |_| Ok(((), edits))).unwrap();
+    store
+        .commit_local::<_, StoreError>("test", |_| Ok(((), edits)))
+        .unwrap();
     let pack = store
         .snapshot("test")
         .unwrap()
@@ -57,6 +59,23 @@ pub(crate) fn pack_of(dir: &Path) -> (Pack, TempDir) {
         .unwrap()
         .pack;
     (pack, scratch)
+}
+
+/// `dir`'s files as a store-held local argosy ([`crate::StoredArgosy`]), with
+/// the scratch store that must outlive it.
+pub(crate) fn stored_of(dir: &Path) -> (crate::StoredArgosy, TempDir) {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Store::open(scratch.path().join("store")).unwrap();
+    let edits: Vec<Edit> = pack_files(dir)
+        .unwrap()
+        .into_iter()
+        .map(|file| Edit::Put {
+            file,
+            expect: Expect::Any,
+        })
+        .collect();
+    store.commit_local_edits("p", edits).unwrap();
+    (crate::StoredArgosy::open(&store, "p").unwrap(), scratch)
 }
 
 /// [`pack_of`], opened for reading; panics if the bundle does not open.

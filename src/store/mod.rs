@@ -60,7 +60,7 @@ use std::time::SystemTime;
 pub use digest::Digest;
 pub use engine::{
     BuildError, BundleStatus, EngineSettings, EngineStatus, EnsureReport, Excluded, IndexState,
-    ProjectEngine,
+    OpenBundle, ProjectEngine,
 };
 pub use error::{Result, StoreError};
 pub use index::{
@@ -187,6 +187,17 @@ pub struct Snapshot {
     pub bundles: Vec<Bundle>,
 }
 
+/// One kept version of a project's local bundle, and what changed when the
+/// next version replaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct History {
+    /// The version.
+    pub version: Version,
+    /// The paths added, changed or removed between this version and the one
+    /// that replaced it, once each.
+    pub changed: Vec<String>,
+}
+
 /// A handle on the store directory; cheap, and holds no lock.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -220,7 +231,7 @@ impl Store {
 
     /// The project's directory. The slug becomes a path component, so anything
     /// but a plain name is refused.
-    fn project_dir(&self, slug: &str) -> Result<PathBuf> {
+    pub(crate) fn project_dir(&self, slug: &str) -> Result<PathBuf> {
         let plain = !slug.is_empty()
             && slug != "."
             && slug != ".."
@@ -389,13 +400,19 @@ impl Store {
     /// expectations on the edits it returns are then checked here, whatever
     /// the closure did; a failed one changes nothing.
     ///
+    /// The closure may fail with any `E` the store's errors convert into, so
+    /// validation done under the lock keeps its own error variant.
+    ///
     /// When this returns `Ok`, the change is on disk and visible to every
     /// process.
-    pub fn commit_local<T>(
+    pub fn commit_local<T, E>(
         &self,
         slug: &str,
-        edit: impl FnOnce(&LocalContent<'_>) -> Result<(T, Vec<Edit>)>,
-    ) -> Result<Commit<T>> {
+        edit: impl FnOnce(&LocalContent<'_>) -> std::result::Result<(T, Vec<Edit>), E>,
+    ) -> std::result::Result<Commit<T>, E>
+    where
+        E: From<StoreError>,
+    {
         let (_project, dir) = self.lock_project(slug)?;
         let packs = dir.join("packs");
         let mut manifest = Manifest::load(&dir)?;
@@ -421,7 +438,7 @@ impl Store {
                 Expect::Is(digest) => found == Some(digest),
             };
             if !met || (matches!(edit, Edit::Delete { .. }) && found.is_none()) {
-                return Err(StoreError::Conflict { path, found });
+                return Err(StoreError::Conflict { path, found }.into());
             }
             if !applied.contains(&path) {
                 applied.push(path.clone());
@@ -477,7 +494,87 @@ impl Store {
     /// the lock was taken. The [`Expect`] on each edit is what stands between
     /// that read and another session's write in between.
     pub fn commit_local_edits(&self, slug: &str, edits: Vec<Edit>) -> Result<Commit<()>> {
-        self.commit_local(slug, |_| Ok(((), edits)))
+        self.commit_local::<_, StoreError>(slug, |_| Ok(((), edits)))
+    }
+
+    /// The project's local bundle, opened; `None` before its first write.
+    ///
+    /// Takes no lock and opens only the local pack, so a reader of the local
+    /// bundle does not pay for every import.
+    pub(crate) fn open_local(&self, slug: &str) -> Result<Option<Pack>> {
+        let dir = self.project_dir(slug)?;
+        loop {
+            let Some(local) = Manifest::load(&dir)?.local else {
+                return Ok(None);
+            };
+            match Pack::open(&dir.join("packs"), local.pack) {
+                // Swept between the manifest read and the open, by a commit
+                // that had already replaced it: go by the newer manifest.
+                Err(error @ StoreError::MissingPack { .. }) => {
+                    if Manifest::load(&dir)?
+                        .local
+                        .is_some_and(|now| now.pack == local.pack)
+                    {
+                        return Err(error);
+                    }
+                }
+                found => return found.map(Some),
+            }
+        }
+    }
+
+    /// The project's kept local versions, newest first, each with the paths
+    /// that changed when the next version replaced it.
+    ///
+    /// Takes no lock and reads no content: each version's file table is
+    /// compared with the table of the pack that replaced it. The current
+    /// version is not listed; it is what [`Snapshot::project`] names.
+    pub fn history(&self, slug: &str) -> Result<Vec<History>> {
+        let dir = self.project_dir(slug)?;
+        loop {
+            let manifest = Manifest::load(&dir)?;
+            // A commit between reading the manifest and opening a pack can
+            // retire the pack: then go by the newer manifest.
+            match retained_history(&dir, &manifest) {
+                Err(error @ StoreError::MissingPack { .. }) => {
+                    if Manifest::load(&dir)? == manifest {
+                        return Err(error);
+                    }
+                }
+                found => return found,
+            }
+        }
+    }
+
+    /// `path` as the local version `version` held it: from the current pack
+    /// when `version` is the local one, else from a kept previous one.
+    /// `Ok(None)` for a path that version lacked; a version retention has
+    /// dropped is [`StoreError::VersionGone`].
+    pub fn read_version(&self, slug: &str, version: Digest, path: &str) -> Result<Option<Vec<u8>>> {
+        let dir = self.project_dir(slug)?;
+        let kept = loop {
+            let manifest = Manifest::load(&dir)?;
+            let listed = manifest.local.is_some_and(|local| local.pack == version)
+                || manifest.previous.iter().any(|kept| kept.pack == version);
+            if !listed {
+                return Err(StoreError::VersionGone { pack: version });
+            }
+            match Pack::open(&dir.join("packs"), version) {
+                // Swept between the manifest read and the open: a newer
+                // manifest says whether it is still kept.
+                Err(error @ StoreError::MissingPack { .. }) => {
+                    if Manifest::load(&dir)? == manifest {
+                        return Err(error);
+                    }
+                }
+                found => break found?,
+            }
+        };
+        match kept.read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Deletes shared packs, and their index segments, that no manifest lists,
@@ -700,4 +797,39 @@ where
     }
     let segment = IndexSegment::assemble(pack, spec, width.unwrap_or(0), inputs, &known)?;
     Ok((segment, journal))
+}
+
+/// [`Store::history`] for one manifest reading: each kept version against the
+/// pack that replaced it, reading file tables only.
+fn retained_history(dir: &Path, manifest: &Manifest) -> Result<Vec<History>> {
+    let packs = dir.join("packs");
+    let mut out = Vec::with_capacity(manifest.previous.len());
+    for (at, version) in manifest.previous.iter().enumerate() {
+        let newer = match at.checked_sub(1) {
+            Some(before) => manifest.previous[before].pack,
+            // The newest kept version was replaced by the current one.
+            None => match manifest.local {
+                Some(local) => local.pack,
+                None => break,
+            },
+        };
+        let old = Pack::open(&packs, version.pack)?;
+        let new = Pack::open(&packs, newer)?;
+        let theirs: BTreeMap<String, Digest> = new
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.digest))
+            .collect();
+        let diff = old.diff(&theirs);
+        out.push(History {
+            version: *version,
+            changed: diff
+                .added
+                .into_iter()
+                .chain(diff.changed)
+                .chain(diff.removed)
+                .collect(),
+        });
+    }
+    Ok(out)
 }

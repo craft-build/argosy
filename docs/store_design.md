@@ -197,13 +197,13 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 
 ## What is built
 
-`src/store/` holds the format, scopes, locks, atomic writes, cleanup, both search legs and the project engine: about 4,800 lines, a third of it FTS5's tokenizer tables, plus 4,800 lines of tests. It needs no new dependency, and **nothing in Argosy uses it yet**, so it changes no behaviour.
+`src/store/` holds the format, scopes, locks, atomic writes, cleanup, both search legs and the project engine: about 5,700 lines, plus 8,100 lines of tests. It needs no new dependency. **Nothing in the CLI or `argosy mcp` uses it yet**, so it changes no behaviour: both still open directories until the cutover. The one thing that reaches it is the MCP session, which has a store-backed form (`ProjectSession::on_store`) that the write tests run on alongside the directory form; the digest protocol that form needs is on the directory one too.
 
 | Included | Not included yet |
 |---|---|
-| Packs, index segments, manifests | Wiring into `pull`, `update` and the MCP tools |
+| Packs, index segments, manifests | Wiring into `pull`, `update` and the CLI's MCP factory |
 | Scopes, locks, shared storage, cleanup | Migration from today's files |
-| Local edits with conflict detection and history | Partial-fetch tools |
+| Local edits with conflict detection and history: `StoredArgosy`, `history`, `read_version` | Partial-fetch tools |
 | Vector reuse, batched embedding with a resumable journal, export, sidecar comparison | |
 | BM25 and vector search over segments, with SQLite's rankings | |
 | The project engine: open, refresh, build, search, status and eval over a project's bundles | |
@@ -213,6 +213,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 - Flipping any single bit of a pack or index file is detected, and so is a torn or altered journal record.
 - The tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point, and both legs give SQLite's hits, scores and order on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`.
 - The engine's reconcile and search scenarios run on all three, including two processes that open a new project together and embed each passage once. Its search gives the fusion of the two legs over the same corpora, and its hit mapping and depth are checked against SQLite's end to end: vec0's float noise can split an exact tie that the store keeps, so the fused comparison scores SQLite's legs as the store scores them.
+- An edit through `StoredArgosy` is visible to a second process's already-open engine on its next search, and 60 edits of one note leave the store within the retention rule: the current pack, the kept previous ones, at most two segments per pack, and no journal of a finished build.
 
 **Not tested:**
 - **Power loss.** The code flushes in the right order, but tests only kill processes.
@@ -221,7 +222,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 ## Remaining risks
 
 - The tokenizer and BM25 match today's FTS5 ranking: a differential test runs the same corpora through SQLite and the segments and gets the same hits, scores and order, and a sweep shows the tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point. The tables come from SQLite 3.54.1; a newer SQLite with new Unicode tables would need the tables retranscribed to stay equal.
-- Each local edit rewrites that project's pack and index. This is cheap up to about 5,000 passages; far beyond that, reconsider the design.
+- Each local edit rewrites that project's pack and index. Measured on a 1,000-passage local argosy (release build, mock model, three runs): the commit takes a median of 21 ms (p90 22 ms) and the commit plus the indexing its own call does a median of 66-67 ms (p90 70 ms), against the plan's gate of about 200 ms. A first full build of those 1,000 passages takes 165-190 ms. Of the 45 ms of indexing, some is spent twice: each edit builds a lexical-only segment and then the vectors one, and both chunk the bundle's passages and rebuild its word postings. Letting the vectors build reuse the lexical-only segment's postings is the next cheap step; splitting the local bundle's index, which the segment format allows, is the one after that. Both wait for an argosy that needs them.
 - Network drives are not supported, because their locks and renames are unreliable.
 
 ## Build order

@@ -1289,7 +1289,7 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
         code = code.with_review_grounding(Arc::new(move |root| {
             let state = &mut *shared.blocking_lock();
             let session = state.session(root)?;
-            argosy::codetools::review::ReviewRuleSet::from_context(&session.context, &session.trust)
+            session.review_rules()
         }));
         server.with_code_tools(Arc::new(code))
     };

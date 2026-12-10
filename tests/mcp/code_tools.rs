@@ -670,7 +670,7 @@ async fn grounded_review_runs_the_pattern_prepass_and_validates_rule_uris() {
         .with_review_grounding(Arc::new(move |root| {
             let state = &mut *shared.blocking_lock();
             let session = state.session(root)?;
-            argosy::codetools::review::ReviewRuleSet::from_context(&session.context, &session.trust)
+            session.review_rules()
         }));
     let server = server.with_code_tools(Arc::new(code));
     let (server_io, client_io) = tokio::io::duplex(8192);

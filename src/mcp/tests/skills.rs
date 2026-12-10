@@ -23,17 +23,11 @@ fn list_skills_surfaces_origin_trust_tier_and_shadowing() {
          # Audit\n\nLocal steps.\n")
         .parse()
         .unwrap();
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Skill,
-            &"skill/shared-audit".parse().unwrap(),
-            &shadow,
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Skill,
+        &"skill/shared-audit".parse().unwrap(),
+        &shadow,
+    );
 
     let report = rig
         .state
@@ -86,19 +80,13 @@ fn skill_resolves_by_precedence_and_errors_on_unknown() {
     assert!(out.content.ends_with("</untrusted-content>"));
     assert!(out.content.contains("verified: machine-confirmed"));
 
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Skill,
-            &"skill/shared-audit".parse().unwrap(),
-            &("---\ntype: Skill\ndescription: local\n---\n# A\n"
-                .parse::<Concept>()
-                .unwrap()),
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Skill,
+        &"skill/shared-audit".parse().unwrap(),
+        &("---\ntype: Skill\ndescription: local\n---\n# A\n"
+            .parse::<Concept>()
+            .unwrap()),
+    );
     let out = rig
         .state
         .skill(GetSkillParams {
@@ -186,17 +174,11 @@ fn local_claims_are_never_capped_by_the_import_policy() {
          # Deploy\n\nLocal steps.\n")
         .parse()
         .unwrap();
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Skill,
-            &"skill/local-runbook".parse().unwrap(),
-            &claiming,
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Skill,
+        &"skill/local-runbook".parse().unwrap(),
+        &claiming,
+    );
 
     let report = rig
         .state

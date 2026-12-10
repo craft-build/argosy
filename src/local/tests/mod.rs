@@ -1,5 +1,7 @@
 //! Unit tests for the local argosy's write surface.
 
+mod stored;
+
 use std::fs;
 use std::str::FromStr;
 
@@ -648,4 +650,186 @@ fn delete_file_form_skill_entry_point_works() {
         .unwrap();
     assert!(!tmp.path().join("skill/reconcile-ledger.md").exists());
     assert!(tmp.path().join("skill").is_dir());
+}
+
+// --- Expectations ---
+
+fn digest_of(path: &std::path::Path) -> crate::store::Digest {
+    crate::store::Digest::of(&fs::read(path).unwrap())
+}
+
+#[test]
+fn write_concept_expecting_checks_its_expectation() {
+    use crate::store::Expect;
+
+    let tmp = fixture_copy("valid-acme-billing");
+    let local = LocalArgosy::open(tmp.path()).unwrap();
+    let target = tmp.path().join("memory/x.md");
+
+    // `Absent` on a missing file is met: the write creates it.
+    let written = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/x"),
+            &note_concept(),
+            Expect::Absent,
+        )
+        .unwrap();
+    assert!(written.created);
+    assert_eq!(written.path, "memory/x.md");
+    assert_eq!(written.digest, digest_of(&target));
+    assert_eq!(written.bytes, fs::metadata(&target).unwrap().len());
+
+    // `Absent` on an existing one is a collision.
+    let err = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/x"),
+            &note_concept(),
+            Expect::Absent,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::ConceptExists { .. }), "got {err:?}");
+
+    // `Is(old)` is met while nothing touched the file, and reports an update.
+    let first = digest_of(&target);
+    let other = Concept::from_str("---\ntype: Session Note\n---\n# Other\n\nBody.\n").unwrap();
+    let written = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/x"),
+            &other,
+            Expect::Is(first),
+        )
+        .unwrap();
+    assert!(!written.created);
+    let second = digest_of(&target);
+
+    // `Is(old)` after another write is a conflict naming what is there now, and writes nothing.
+    let err = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/x"),
+            &note_concept(),
+            Expect::Is(first),
+        )
+        .unwrap_err();
+    match err {
+        Error::EditConflict { path, found } => {
+            assert_eq!(path, "memory/x");
+            assert_eq!(found, second);
+        }
+        other => panic!("got {other:?}"),
+    }
+    assert_eq!(digest_of(&target), second);
+
+    // `Is(_)` on a missing file says it was deleted.
+    let err = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/gone"),
+            &note_concept(),
+            Expect::Is(first),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::EditConflictGone { ref path } if path == "memory/gone"),
+        "got {err:?}"
+    );
+    assert!(!tmp.path().join("memory/gone.md").exists());
+
+    // A refused write never leaves a half-made directory behind.
+    let err = local
+        .write_concept_expecting(
+            Namespace::Memory,
+            &id("memory/deep/nested/gone"),
+            &note_concept(),
+            Expect::Is(first),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::EditConflictGone { .. }));
+    assert!(!tmp.path().join("memory/deep").exists());
+}
+
+#[test]
+fn delete_concept_expecting_checks_its_expectation() {
+    use crate::store::Expect;
+
+    let tmp = fixture_copy("valid-acme-billing");
+    let local = LocalArgosy::open(tmp.path()).unwrap();
+    let target = tmp.path().join("memory/gotchas.md");
+    let before = fs::read(&target).unwrap();
+
+    // A stale digest is a conflict, and the file stays.
+    let err = local
+        .delete_concept_expecting(
+            Namespace::Memory,
+            &id("memory/gotchas"),
+            Expect::Is(crate::store::Digest::of(b"something else")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::EditConflict { found, .. } if found == digest_of(&target)),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), before);
+
+    // The digest as read is met.
+    let deleted = local
+        .delete_concept_expecting(
+            Namespace::Memory,
+            &id("memory/gotchas"),
+            Expect::Is(digest_of(&target)),
+        )
+        .unwrap();
+    assert_eq!(deleted.path, "memory/gotchas.md");
+    assert_eq!(deleted.digest, crate::store::Digest::of(&before));
+    assert!(!target.exists());
+
+    // Deleting what is already gone: `Any` says not found, `Is` says it was deleted.
+    let err = local
+        .delete_concept_expecting(Namespace::Memory, &id("memory/gotchas"), Expect::Any)
+        .unwrap_err();
+    assert!(matches!(err, Error::ConceptNotFound { .. }), "got {err:?}");
+    let err = local
+        .delete_concept_expecting(
+            Namespace::Memory,
+            &id("memory/gotchas"),
+            Expect::Is(deleted.digest),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::EditConflictGone { .. }), "got {err:?}");
+}
+
+#[test]
+fn promote_memory_expecting_refuses_a_source_changed_since_it_was_read() {
+    use crate::store::{Digest, Expect};
+
+    let tmp = fixture_copy("valid-acme-billing");
+    let local = LocalArgosy::open(tmp.path()).unwrap();
+    let seen = digest_of(&tmp.path().join("memory/gotchas.md"));
+
+    let err = local
+        .promote_memory_expecting(
+            &id("memory/gotchas"),
+            PromotionTarget::Document,
+            &id("document/stale-promotion"),
+            None,
+            Expect::Is(Digest::of(b"a version that never was")),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::EditConflict { .. }), "got {err:?}");
+    assert!(!tmp.path().join("document/stale-promotion.md").exists());
+
+    let promotion = local
+        .promote_memory_expecting(
+            &id("memory/gotchas"),
+            PromotionTarget::Document,
+            &id("document/fresh-promotion"),
+            None,
+            Expect::Is(seen),
+        )
+        .unwrap();
+    assert_eq!(promotion.drafted.concept_type(), Some("Session Note"));
+    assert!(tmp.path().join("document/fresh-promotion.md").is_file());
 }

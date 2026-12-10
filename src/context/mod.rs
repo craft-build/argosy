@@ -10,11 +10,12 @@ use snafu::ensure;
 use crate::bundle::{Argosy, Namespace};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{
-    DuplicateArgosyNameSnafu, InvalidUriSnafu, NotAnArgosySnafu, Result, UnknownArgosySnafu,
-    ValidationSnafu,
+    ConceptNotFoundSnafu, DuplicateArgosyNameSnafu, InvalidUriSnafu, NotAnArgosySnafu, Result,
+    UnknownArgosySnafu, ValidationSnafu,
 };
 use crate::local::LocalArgosy;
 use crate::skill::Skill;
+use crate::store::{Digest, OpenBundle, Origin};
 use crate::styleguide::StyleguideRule;
 
 /// The characters an `argosy://` URI body may contain (v1 has no percent-encoding).
@@ -298,6 +299,12 @@ impl ProjectContext {
         &self.excluded
     }
 
+    /// The argosys of this context, opened for reading: what [`Opened`]
+    /// serves for a project whose argosies are directories.
+    pub(crate) fn opened(&self) -> Opened<'_> {
+        Opened::Directory(self)
+    }
+
     /// Finds an active argosy by manifest name — the local one first, then
     /// the imported ones in registration order.
     pub fn argosy_named(&self, name: &str) -> Option<ArgosyRef<'_>> {
@@ -311,10 +318,139 @@ impl ProjectContext {
     }
 
     /// Resolves a qualified id to its concept, reading it through its
+    /// bundle's source; see [`Opened::resolve`].
+    pub fn resolve(&self, qid: &QualifiedConceptId) -> Result<Concept> {
+        self.opened().resolve(qid)
+    }
+
+    /// Parses `uri` ([`QualifiedConceptId::from_uri`]) and resolves it
+    /// ([`ProjectContext::resolve`]).
+    pub fn read_uri(&self, uri: &str) -> Result<Concept> {
+        self.opened().read_uri(uri)
+    }
+
+    /// Lists every skill across all active argosies in precedence order;
+    /// see [`Opened::list_skills`].
+    pub fn list_skills(&self) -> Result<Vec<SkillListing>> {
+        self.opened().list_skills()
+    }
+
+    /// The highest-precedence skill of that name: the first matching entry
+    /// of [`ProjectContext::list_skills`]. Returned by value — a cache
+    /// would go stale on writes through [`ProjectContext::local`].
+    pub fn resolve_skill(&self, name: &str) -> Result<Option<SkillListing>> {
+        self.opened().resolve_skill(name)
+    }
+
+    /// Lists styleguide rules across all active argosys; see
+    /// [`Opened::list_rules`].
+    pub fn list_rules(
+        &self,
+        language: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<RuleListing>> {
+        self.opened().list_rules(language, category)
+    }
+}
+
+/// One project's argosys, opened for reading, wherever they live: a
+/// [`ProjectContext`]'s directories, or the packs a
+/// [`crate::store::ProjectEngine`] has loaded.
+///
+/// Every read goes through this, so a session over the store and one over
+/// directories resolve, list and refuse the same way. Precedence is the
+/// order of [`Opened::in_precedence_order`]: the local bundle, then imports.
+pub(crate) enum Opened<'a> {
+    /// Argosys opened from directories.
+    Directory(&'a ProjectContext),
+    /// Argosys opened from the store's packs, local first.
+    Store(Vec<OpenBundle>),
+}
+
+impl Opened<'_> {
+    /// Every active argosy in precedence order, each with its manifest name.
+    fn in_precedence_order(&self) -> Vec<(&str, &Argosy)> {
+        match self {
+            Self::Directory(context) => std::iter::once(&*context.local)
+                .chain(context.imported.iter())
+                .map(|argosy| (argosy.manifest().name(), argosy))
+                .collect(),
+            Self::Store(bundles) => bundles
+                .iter()
+                .map(|bundle| (bundle.name.as_str(), &bundle.argosy))
+                .collect(),
+        }
+    }
+
+    /// The local, writable bundle, when the project has one that opens.
+    pub(crate) fn local(&self) -> Option<&Argosy> {
+        match self {
+            Self::Directory(context) => Some(context.local()),
+            Self::Store(bundles) => bundles
+                .first()
+                .filter(|bundle| bundle.origin == Origin::Local)
+                .map(|bundle| &bundle.argosy),
+        }
+    }
+
+    /// Whether `name` is the local bundle's manifest name. An unknown name
+    /// is not local.
+    pub(crate) fn is_local(&self, name: &str) -> bool {
+        self.local()
+            .is_some_and(|local| local.manifest().name() == name)
+    }
+
+    /// The active argosy named `name`: the local one first, then the
+    /// imported ones in precedence order.
+    pub(crate) fn argosy_named(&self, name: &str) -> Option<&Argosy> {
+        self.in_precedence_order()
+            .into_iter()
+            .find(|(listed, _)| *listed == name)
+            .map(|(_, argosy)| argosy)
+    }
+
+    /// The imported argosys in precedence order, each with its manifest name.
+    pub(crate) fn imports(&self) -> Vec<(&str, &Argosy)> {
+        match self {
+            Self::Directory(context) => context
+                .imported()
+                .map(|argosy| (argosy.manifest().name(), argosy))
+                .collect(),
+            Self::Store(bundles) => bundles
+                .iter()
+                .filter(|bundle| bundle.origin != Origin::Local)
+                .map(|bundle| (bundle.name.as_str(), &bundle.argosy))
+                .collect(),
+        }
+    }
+
+    /// The git commit an import was pulled at, or `None` for the local book,
+    /// unknown names, and imports without provenance.
+    pub(crate) fn import_commit(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Directory(context) => context.import_commit(name),
+            Self::Store(bundles) => bundles
+                .iter()
+                .find(|bundle| bundle.name == name)
+                .and_then(|bundle| bundle.commit.as_deref()),
+        }
+    }
+
+    /// Resolves a qualified id to its concept, reading it through its
     /// bundle's source.
     ///
     /// Refuses ids outside their namespace; a symlinked path is never read.
-    pub fn resolve(&self, qid: &QualifiedConceptId) -> Result<Concept> {
+    pub(crate) fn resolve(&self, qid: &QualifiedConceptId) -> Result<Concept> {
+        self.resolve_with_digest(qid).map(|(concept, _)| concept)
+    }
+
+    /// [`Opened::resolve`], with the digest of the file as stored: what a
+    /// write's `expected_digest` is checked against, and the value an
+    /// integrity sidecar lists.
+    pub(crate) fn resolve_with_digest(
+        &self,
+        qid: &QualifiedConceptId,
+    ) -> Result<(Concept, Digest)> {
         let first = qid.id.as_str().split('/').next().unwrap_or_default();
         ensure!(
             first == qid.namespace.as_dir_name() && qid.id.as_str().contains('/'),
@@ -326,17 +462,13 @@ impl ProjectContext {
                 ),
             }
         );
-        let argosy = match self.argosy_named(&qid.argosy) {
-            Some(ArgosyRef::Local(local)) => &**local,
-            Some(ArgosyRef::Imported(argosy)) => argosy,
-            None => {
-                return UnknownArgosySnafu {
-                    name: qid.argosy.clone(),
-                }
-                .fail();
+        let Some(argosy) = self.argosy_named(&qid.argosy) else {
+            return UnknownArgosySnafu {
+                name: qid.argosy.clone(),
             }
+            .fail();
         };
-        let not_found = || crate::error::ConceptNotFoundSnafu { id: qid.id.clone() }.fail();
+        let not_found = || ConceptNotFoundSnafu { id: qid.id.clone() }.fail();
         // A symlinked namespace dir counts as absent crate-wide.
         if !argosy.has_namespace(&qid.namespace) {
             return not_found();
@@ -345,28 +477,29 @@ impl ProjectContext {
         let Some(bytes) = argosy.read(&rel)? else {
             return not_found();
         };
-        Concept::from_bytes(&bytes, &rel)
+        let digest = Digest::of(&bytes);
+        let concept = Concept::from_bytes(&bytes, &rel)?;
+        Ok((concept, digest))
     }
 
     /// Parses `uri` ([`QualifiedConceptId::from_uri`]) and resolves it
-    /// ([`ProjectContext::resolve`]).
-    pub fn read_uri(&self, uri: &str) -> Result<Concept> {
+    /// ([`Opened::resolve`]).
+    pub(crate) fn read_uri(&self, uri: &str) -> Result<Concept> {
         let qid = QualifiedConceptId::from_uri(uri)?;
         self.resolve(&qid)
     }
 
-    /// Every active argosy in precedence order (local first, then imported
-    /// in registration order) paired with its manifest name.
-    fn in_precedence_order(&self) -> impl Iterator<Item = (&str, &Argosy)> {
-        std::iter::once(&*self.local)
-            .chain(self.imported.iter())
-            .map(|a| (a.manifest().name(), a))
+    /// [`Opened::read_uri`], with the stored file's digest
+    /// ([`Opened::resolve_with_digest`]).
+    pub(crate) fn read_uri_with_digest(&self, uri: &str) -> Result<(Concept, Digest)> {
+        let qid = QualifiedConceptId::from_uri(uri)?;
+        self.resolve_with_digest(&qid)
     }
 
     /// Lists every skill across all active argosys in precedence order,
     /// each tagged with its origin argosy. Name collisions are flagged
     /// [`SkillListing::shadowed`] rather than dropped.
-    pub fn list_skills(&self) -> Result<Vec<SkillListing>> {
+    pub(crate) fn list_skills(&self) -> Result<Vec<SkillListing>> {
         let mut listings = Vec::new();
         for (name, argosy) in self.in_precedence_order() {
             for skill in Skill::list(argosy)? {
@@ -387,9 +520,8 @@ impl ProjectContext {
     }
 
     /// The highest-precedence skill of that name: the first matching entry
-    /// of [`ProjectContext::list_skills`]. Returned by value — a cache
-    /// would go stale on writes through [`ProjectContext::local`].
-    pub fn resolve_skill(&self, name: &str) -> Result<Option<SkillListing>> {
+    /// of [`Opened::list_skills`].
+    pub(crate) fn resolve_skill(&self, name: &str) -> Result<Option<SkillListing>> {
         Ok(self
             .list_skills()?
             .into_iter()
@@ -397,12 +529,9 @@ impl ProjectContext {
     }
 
     /// Lists styleguide rules across all active argosys (combined, never
-    /// replaced), narrowed by exact facet matches via [`StyleguideRule::filter`]
-    /// (`None` = no constraint).
-    ///
-    /// These filesystem-level listings are the ground truth the semantic
-    /// index must match.
-    pub fn list_rules(
+    /// replaced), narrowed by exact facet matches via
+    /// [`StyleguideRule::filter`] (`None` = no constraint).
+    pub(crate) fn list_rules(
         &self,
         language: Option<&str>,
         category: Option<&str>,

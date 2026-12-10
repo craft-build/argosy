@@ -69,6 +69,18 @@ pub enum Error {
     ConceptNotFound { id: ConceptId },
 
     #[snafu(display(
+        "`{path}` changed since it was read (now `{found}`); read it again, then resend with its \
+         `digest` as `expected_digest` — or omit `expected_digest` to overwrite"
+    ))]
+    EditConflict {
+        path: String,
+        found: crate::store::Digest,
+    },
+
+    #[snafu(display("`{path}` no longer exists; it was deleted since it was read"))]
+    EditConflictGone { path: String },
+
+    #[snafu(display(
         "`argosy.md`, `index.md`, and `log.md` are reserved filenames and cannot be write targets"
     ))]
     ReservedFilename,

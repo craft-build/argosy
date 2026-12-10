@@ -23,8 +23,8 @@ use crate::codetools::{self, CodeTools};
 #[cfg(feature = "decision")]
 use super::params::AskParams;
 use super::params::{
-    GetSkillParams, ListSkillsParams, PromoteParams, ReadParams, ReadPathParams, RulesParams,
-    SearchParams, WriteParams,
+    DeleteParams, GetSkillParams, ListSkillsParams, PromoteParams, ReadParams, ReadPathParams,
+    RulesParams, SearchParams, WriteParams,
 };
 use super::prompts::{get_prompt_result, prompt_definitions};
 use super::session::McpState;
@@ -442,11 +442,11 @@ where
                 "read_memory" => Some(dispatch!(lock, args, read_memory : ReadPathParams)),
                 "read" => Some(dispatch!(lock, args, read : ReadParams)),
                 "write_memory" => Some(dispatch!(lock, args, write_memory : WriteParams)),
-                "delete_memory" => Some(dispatch!(lock, args, delete_memory : ReadPathParams)),
+                "delete_memory" => Some(dispatch!(lock, args, delete_memory : DeleteParams)),
                 "write_rule" => Some(dispatch!(lock, args, write_rule : WriteParams)),
-                "delete_rule" => Some(dispatch!(lock, args, delete_rule : ReadPathParams)),
+                "delete_rule" => Some(dispatch!(lock, args, delete_rule : DeleteParams)),
                 "write_document" => Some(dispatch!(lock, args, write_document : WriteParams)),
-                "delete_document" => Some(dispatch!(lock, args, delete_document : ReadPathParams)),
+                "delete_document" => Some(dispatch!(lock, args, delete_document : DeleteParams)),
                 "promote" => Some(dispatch!(lock, args, promote : PromoteParams)),
                 _ => None,
             };

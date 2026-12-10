@@ -13,6 +13,7 @@ use super::*;
 #[cfg(feature = "default-index")]
 mod search;
 
+mod edits;
 mod engine;
 mod engine_search;
 
@@ -641,7 +642,7 @@ fn an_edit_computed_under_the_lock_sees_the_latest_version() {
         let writer = store.clone();
         thread::spawn(move || {
             writer
-                .commit_local("p", |content| {
+                .commit_local::<_, StoreError>("p", |content| {
                     assert!(content.get("memory/a.md").is_none(), "no lock was held");
                     let _ = holding.send(());
                     thread::sleep(Duration::from_millis(300));
@@ -657,7 +658,7 @@ fn an_edit_computed_under_the_lock_sees_the_latest_version() {
     held.recv_timeout(Duration::from_secs(20)).unwrap();
     let second = thread::spawn(move || {
         store
-            .commit_local("p", |content| {
+            .commit_local::<_, StoreError>("p", |content| {
                 Ok((content.get("memory/a.md").unwrap().to_vec(), vec![]))
             })
             .unwrap()
@@ -810,6 +811,144 @@ fn recent_local_versions_are_kept_and_older_ones_go() {
     backdate(&v8, KEPT_DAYS as u64 + 1);
     store.commit_local_edits("p", edit("v30")).unwrap();
     assert!(!versions(&store.snapshot("p").unwrap().project).contains(&b"v8".to_vec()));
+}
+
+#[test]
+fn history_lists_kept_versions_with_what_changed() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let manifest = "---\ntype: Argosy Manifest\nname: one\nargosy_version: \"0.3.1\"\n---\n# one\n";
+    store
+        .commit_local_edits(
+            "p",
+            vec![
+                put("argosy.md", manifest, Expect::Absent),
+                put("memory/a.md", "a1", Expect::Absent),
+                put("memory/b.md", "b1", Expect::Absent),
+            ],
+        )
+        .unwrap();
+    let local = || store.snapshot("p").unwrap().project;
+    let v1 = local().local.unwrap().pack;
+
+    // v2 changes a; v3 adds c and removes b.
+    store
+        .commit_local_edits("p", vec![put("memory/a.md", "a2", Expect::Any)])
+        .unwrap();
+    let v2 = local().local.unwrap().pack;
+    store
+        .commit_local_edits(
+            "p",
+            vec![
+                put("memory/c.md", "c1", Expect::Absent),
+                Edit::Delete {
+                    path: "memory/b.md".to_string(),
+                    expect: Expect::Any,
+                },
+            ],
+        )
+        .unwrap();
+    let v3 = local().local.unwrap().pack;
+    let history = store.history("p").unwrap();
+    assert_eq!(
+        history.iter().map(|h| h.version.pack).collect::<Vec<_>>(),
+        [v2, v1],
+        "newest first, the current version apart"
+    );
+    let paths = |at: usize| {
+        let mut changed = history[at].changed.clone();
+        changed.sort();
+        changed
+    };
+    assert_eq!(paths(0), ["memory/b.md", "memory/c.md"], "v2 against v3");
+    assert_eq!(paths(1), ["memory/a.md"], "v1 against v2");
+    let kept = local().previous;
+    assert_eq!(
+        history[0].version, kept[0],
+        "the version as the manifest lists it"
+    );
+
+    // Enough edits that the count cut drops all three.
+    for n in 0..10 {
+        store
+            .commit_local_edits("p", vec![put("memory/a.md", &format!("a{n}"), Expect::Any)])
+            .unwrap();
+    }
+    let history = store.history("p").unwrap();
+    assert_eq!(history.len(), KEPT_PREVIOUS, "a pruned version is absent");
+    assert!(
+        history
+            .iter()
+            .all(|h| ![v1, v2, v3].contains(&h.version.pack)),
+        "{history:?}"
+    );
+    assert!(
+        history.iter().all(|h| h.changed == ["memory/a.md"]),
+        "{history:?}"
+    );
+
+    // A project never written to has no history.
+    assert!(store.history("q").unwrap().is_empty());
+}
+
+#[test]
+fn read_version_reads_a_kept_version_and_names_a_pruned_one() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let manifest = "---\ntype: Argosy Manifest\nname: one\nargosy_version: \"0.3.1\"\n---\n# one\n";
+    store
+        .commit_local_edits(
+            "p",
+            vec![
+                put("argosy.md", manifest, Expect::Absent),
+                put("memory/a.md", "a1", Expect::Absent),
+            ],
+        )
+        .unwrap();
+    let v1 = store.snapshot("p").unwrap().project.local.unwrap().pack;
+    assert_eq!(
+        store.read_version("p", v1, "memory/a.md").unwrap(),
+        Some(b"a1".to_vec()),
+        "the current version reads through too"
+    );
+    assert_eq!(store.read_version("p", v1, "memory/b.md").unwrap(), None);
+
+    store
+        .commit_local_edits("p", vec![put("memory/a.md", "a2", Expect::Any)])
+        .unwrap();
+    assert_eq!(
+        store.read_version("p", v1, "memory/a.md").unwrap(),
+        Some(b"a1".to_vec())
+    );
+    assert_eq!(
+        store.read_version("p", v1, "memory/never.md").unwrap(),
+        None,
+        "a path that version lacked"
+    );
+    let gone = store.read_version("p", Digest::of(b"never a version"), "memory/a.md");
+    assert!(
+        matches!(gone, Err(StoreError::VersionGone { .. })),
+        "a version that was never kept"
+    );
+
+    // Distinct content each time, so no edit lands back on an earlier pack.
+    for n in 0..(KEPT_PREVIOUS + 1) {
+        store
+            .commit_local_edits(
+                "p",
+                vec![put("memory/a.md", &format!("later {n}"), Expect::Any)],
+            )
+            .unwrap();
+    }
+    let error = store.read_version("p", v1, "memory/a.md").unwrap_err();
+    assert!(
+        matches!(error, StoreError::VersionGone { pack } if pack == v1),
+        "retention dropped it: {error}"
+    );
+    assert!(
+        error.to_string().contains("no longer kept"),
+        "says what history keeps: {error}"
+    );
 }
 
 #[test]

@@ -21,6 +21,9 @@ pub enum StoreError {
     UnsupportedVersion { path: PathBuf, version: u32 },
     /// A manifest lists a pack that is not on disk.
     MissingPack { id: Digest },
+    /// A local version that retention has dropped, so history no longer
+    /// holds it.
+    VersionGone { pack: Digest },
     /// A local edit's [`super::Expect`] did not hold; nothing was written.
     Conflict { path: String, found: Option<Digest> },
     /// A bundle file path that is not plain, relative, and `/`-separated, or
@@ -47,6 +50,13 @@ impl fmt::Display for StoreError {
                 path.display()
             ),
             Self::MissingPack { id } => write!(f, "pack `{id}` is missing from the store"),
+            Self::VersionGone { pack } => write!(
+                f,
+                "version `{pack}` of the local bundle is no longer kept: history holds the \
+                 newest {} versions and the last version of each day for {} days",
+                super::retention::KEPT_PREVIOUS,
+                super::retention::KEPT_DAYS
+            ),
             Self::Conflict { path, found: None } => {
                 write!(f, "`{path}` does not exist (it may have been deleted)")
             }

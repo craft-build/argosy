@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(index)* passages carry a byte range into their source file and the chunker has a version string, groundwork for the store's index segments; chunking and embedded text are unchanged
 - *(store)* index segments carry word postings (with positions) and the filter fields; vector and BM25 search over segments reproduce SQLite's vec0 and FTS5 rankings, with FTS5's `unicode61` tokenizer ported, checked by a differential test against SQLite. No behaviour change yet
 - *(store)* the project engine: opens a project's bundles from the store, refreshes when a manifest moves, builds a lexical-only segment before any embedding so content stays searchable when the model is down, reuses vectors from a bundle's previous version and from other bundles, and searches with both legs. Not wired into the CLI or MCP yet, so no behaviour change
+- *(local)* `StoredArgosy`: the local argosy's write surface through the store, where an edit's expectation is checked under the project lock
+- *(store)* `Store::history` and `Store::read_version`: the local bundle's kept versions and what each changed, and a file as an older version held it
+
+### Changed
+
+- *(mcp)* [**breaking**] `read` and `read_memory` return the stored file's `digest`, and `write_*`/`delete_*` take an optional `expected_digest`. An edit to a document that changed since the session read it now fails with a conflict naming the current digest instead of overwriting it; an agent gets that protection without changing how it calls the tools. A path the session never read is overwritten as before, and the old version stays in history
+- *(mcp)* [**breaking**] for Rust callers: `ProjectSession`'s `context` and `index` fields become `review_rules()`, and the delete tools take `DeleteParams`
 
 ### Fixed
 

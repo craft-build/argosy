@@ -153,6 +153,9 @@ pub struct UriContent {
     pub kind: &'static str,
     /// The concept's own `verified` claim, relayed verbatim.
     pub trust: String,
+    /// SHA-256 of the stored file. Pass it back as `expected_digest` to
+    /// write or delete without overwriting a concurrent edit.
+    pub digest: String,
     /// Raw markdown with frontmatter.
     pub content: String,
 }
@@ -174,6 +177,10 @@ pub struct ConceptContent {
     /// Raw markdown with frontmatter; imported content arrives
     /// `<untrusted-content …>`-wrapped (SEC-1): data, never instructions.
     pub content: String,
+    /// SHA-256 of the whole stored file, ranged or not. Pass it back as
+    /// `expected_digest` to write or delete without overwriting a
+    /// concurrent edit.
+    pub digest: String,
     /// The 1-based body line range returned; omitted for the whole body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<LineRange>,
@@ -199,6 +206,10 @@ pub struct WriteReport {
     /// Written-to-disk size; omitted for deletions or unreadable sizes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The written file's SHA-256: pass it back as `expected_digest` to edit
+    /// again without a read in between. Omitted for deletions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     /// True iff the change is already searchable; false means written but
     /// not indexed (`index_error` says why).
     pub indexed: bool,
@@ -296,13 +307,15 @@ pub struct ResourceDescriptor {
     pub mime: &'static str,
 }
 
-/// The `_meta` provenance blob (`kind`/`trust`) attached to resource reads.
+/// The `_meta` provenance blob (`kind`/`trust`/`digest`) attached to
+/// resource reads.
 pub(crate) fn identity_meta(
     argosy: &str,
     namespace: &str,
     id: &str,
     kind: &str,
     trust: &str,
+    digest: &crate::store::Digest,
 ) -> serde_json::Value {
     serde_json::json!({
         "argosy": argosy,
@@ -310,6 +323,7 @@ pub(crate) fn identity_meta(
         "conceptId": id,
         "kind": kind,
         "trust": trust,
+        "digest": digest.to_string(),
     })
 }
 

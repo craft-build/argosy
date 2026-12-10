@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn search_k_defaults_to_eight_and_every_filter_field_maps() {
-    let mut rig = rig();
+    let rig = rig();
     // The fixture index holds 8 units; a ninth makes the default k=8 observable.
     let ninth: Concept = ("---\n\
          type: Reference\n\
@@ -14,17 +14,11 @@ fn search_k_defaults_to_eight_and_every_filter_field_maps() {
          # Layout\n\nColumns.\n")
         .parse()
         .unwrap();
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Document,
-            &"document/settlement-layout".parse().unwrap(),
-            &ninth,
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Document,
+        &"document/settlement-layout".parse().unwrap(),
+        &ninth,
+    );
     // A fresh state so its factory reconciles an index over the new unit count.
     let mut state = McpState::new(factory(
         rig.local.path().to_path_buf(),
@@ -341,7 +335,7 @@ fn search_rules_hits_only_styleguide_and_facets_apply() {
 
 #[test]
 fn search_rules_deduplicates_chunks_of_one_rule() {
-    let mut rig = rig();
+    let rig = rig();
     // A long rule whose passages all match the query.
     let mut body = "# Zephyr Backoff\n\nThe zephyr backoff retry ledger policy.\n\n".to_string();
     for section in 1..=8 {
@@ -362,19 +356,13 @@ fn search_rules_deduplicates_chunks_of_one_rule() {
     )
     .parse()
     .unwrap();
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Styleguide,
-            &"styleguide/rust/error_handling/zephyr-backoff"
-                .parse()
-                .unwrap(),
-            &rule,
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Styleguide,
+        &"styleguide/rust/error_handling/zephyr-backoff"
+            .parse()
+            .unwrap(),
+        &rule,
+    );
     // A fresh state so its factory reconciles an index over the new rule.
     let mut state = McpState::new(factory(
         rig.local.path().to_path_buf(),
@@ -488,7 +476,7 @@ fn imported_hit_trust_is_capped_not_claimed() {
 
 #[test]
 fn local_hits_relay_their_own_claim_verbatim() {
-    let mut rig = rig();
+    let rig = rig();
     let claimed: Concept = ("---\n\
          type: Memory\n\
          description: Pinned facts about the billing ledger.\n\
@@ -497,28 +485,13 @@ fn local_hits_relay_their_own_claim_verbatim() {
          # Pinned\n\nLedger facts.\n")
         .parse()
         .unwrap();
-    rig.state
-        .session(project())
-        .unwrap()
-        .context
-        .local()
-        .write_concept(
-            Namespace::Memory,
-            &"memory/pinned-facts".parse().unwrap(),
-            &claimed,
-        )
-        .unwrap();
+    rig.write_local(
+        Namespace::Memory,
+        &"memory/pinned-facts".parse().unwrap(),
+        &claimed,
+    );
     // A fresh state so its factory reconciles an index including the write.
-    let mut state = McpState::new(factory(
-        rig.state
-            .session(project())
-            .unwrap()
-            .context
-            .local()
-            .root()
-            .to_path_buf(),
-        Vec::new(),
-    ));
+    let mut state = McpState::new(factory(rig.local_root(), Vec::new()));
     let report = state
         .search(SearchParams {
             cwd: project(),

@@ -151,6 +151,19 @@ pub struct Excluded {
     pack: Digest,
 }
 
+/// One bundle a project can see, opened for reading.
+#[derive(Debug)]
+pub struct OpenBundle {
+    /// The bundle's manifest name.
+    pub name: String,
+    /// Which scope lists the bundle.
+    pub origin: Origin,
+    /// The commit that was pulled for a pulled bundle; `None` for the local one.
+    pub commit: Option<String>,
+    /// The bundle, from a second handle on its pack.
+    pub argosy: Argosy,
+}
+
 /// What [`ProjectEngine::status`] found.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EngineStatus {
@@ -524,6 +537,44 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
     /// The provider the vectors are built for.
     pub fn provider(&self) -> &P {
         &self.provider
+    }
+
+    /// The store the project is in.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The project's slug, as the store knows it.
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    /// The bundles that did not open as argosys, and why, as the last
+    /// refresh found them.
+    pub fn excluded(&self) -> &[Excluded] {
+        &self.excluded
+    }
+
+    /// Refreshes, then every loaded bundle opened for reading: the local
+    /// bundle first, then project imports, then globals.
+    ///
+    /// Each is a second `Pack::open` of its pack, as a build takes, so the
+    /// snapshot's own handle stays what the store's calls take.
+    pub fn open_bundles(&mut self) -> Result<Vec<OpenBundle>> {
+        self.refresh()?;
+        let mut opened = Vec::with_capacity(self.loaded.len());
+        for loaded in &self.loaded {
+            let bundle = &self.snapshot.bundles[loaded.at];
+            let area = self.store.area(&self.slug, bundle.origin)?;
+            let pack = Pack::open(&area.join("packs"), bundle.pack.id())?;
+            opened.push(OpenBundle {
+                name: loaded.name.clone(),
+                origin: loaded.key.0,
+                commit: bundle.pin.as_ref().map(|pin| pin.commit.clone()),
+                argosy: Argosy::from_pack(pack)?,
+            });
+        }
+        Ok(opened)
     }
 
     /// The loaded segments, as the two legs take them.

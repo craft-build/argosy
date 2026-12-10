@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use snafu::{OptionExt, ResultExt};
 
 use crate::bundle::Namespace;
-use crate::context::{ArgosyRef, ProjectContext, QualifiedConceptId};
+use crate::context::{Opened, ProjectContext, QualifiedConceptId};
 use crate::error::{CodeToolSnafu, Error, Result, ReviewEncodingSnafu, ReviewIoSnafu};
 use crate::trust::{Origin, TrustPolicy};
 
@@ -238,8 +238,15 @@ impl ReviewRuleSet {
     /// with an invalid `pattern` is counted in
     /// [`invalid_patterns`](Self::invalid_patterns), never an error.
     pub fn from_context(context: &ProjectContext, trust: &TrustPolicy) -> Result<Self> {
+        Self::from_opened(&context.opened(), trust)
+    }
+
+    /// [`ReviewRuleSet::from_context`] over argosys a caller has already
+    /// opened: a session on the store names the same bundles by their
+    /// manifest names, so the URIs are the same.
+    pub(crate) fn from_opened(opened: &Opened<'_>, trust: &TrustPolicy) -> Result<Self> {
         let mut set = Self::default();
-        for listing in context.list_rules(None, None)? {
+        for listing in opened.list_rules(None, None)? {
             let uri = format!("argosy://{}/{}", listing.argosy, listing.rule.id().as_str());
             set.rule_uris.insert(uri.clone());
             let Some(pattern) = listing
@@ -254,9 +261,10 @@ impl ReviewRuleSet {
                 set.invalid_patterns += 1;
                 continue;
             };
-            let origin = match context.argosy_named(&listing.argosy) {
-                Some(ArgosyRef::Local(_)) => (Origin::Local, "local"),
-                _ => (Origin::Imported, "imported"),
+            let origin = if opened.is_local(&listing.argosy) {
+                (Origin::Local, "local")
+            } else {
+                (Origin::Imported, "imported")
             };
             let label = listing
                 .rule

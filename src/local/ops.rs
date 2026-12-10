@@ -8,15 +8,14 @@ use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::bundle::{Argosy, Manifest, Namespace};
 use crate::concept::{Concept, ConceptId};
-use crate::error::{
-    ConceptExistsSnafu, ConceptNotFoundSnafu, IoSnafu, NamespaceContractViolationSnafu,
-    ReservedFilenameSnafu, Result, ValidationSnafu,
-};
+use crate::error::{ConceptExistsSnafu, ConceptNotFoundSnafu, IoSnafu, Result, ValidationSnafu};
+use crate::store::{Digest, Expect};
 use yaml_serde::{Mapping, Value};
 
 use super::LocalArgosy;
 use super::{
-    Promotion, PromotionTarget, contract_violation, is_skill_entry_point, with_memory_type,
+    Deleted, Promotion, PromotionTarget, Written, check_delete, file_path, prepare_write,
+    promotion_draft, resolve_rel, unmet,
 };
 
 impl LocalArgosy {
@@ -105,36 +104,14 @@ impl LocalArgosy {
     ///
     /// Refuses custom namespaces, ids outside the namespace, and reserved filenames.
     fn resolve_path(&self, namespace: &Namespace, id: &ConceptId) -> Result<(PathBuf, PathBuf)> {
-        if let Namespace::Custom(name) = namespace {
-            return ValidationSnafu {
-                reason: format!(
-                    "custom namespace `{name}` is producer-owned: the library does not know \
-                     its concept contract, so it refuses to write into it"
-                ),
-            }
-            .fail();
-        }
-        let rel = id.to_relative_path();
-        let mut first = rel.components();
-        let under_namespace = matches!(
-            first.next(),
-            Some(Component::Normal(c)) if c == std::ffi::OsStr::new(namespace.as_dir_name())
-        ) && first.next().is_some();
-        ensure!(
-            under_namespace,
-            ValidationSnafu {
-                reason: format!(
-                    "concept id `{id}` is not under the `{}/` namespace",
-                    namespace.as_dir_name()
-                )
-            }
-        );
-        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        ensure!(
-            !Namespace::RESERVED_FILENAMES.contains(&name),
-            ReservedFilenameSnafu
-        );
-        let path = self.root.join(&rel);
+        let rel = resolve_rel(namespace, id)?;
+        let path = self.absolute(namespace, id, &rel)?;
+        Ok((rel, path))
+    }
+
+    /// `rel` under this bundle's root.
+    fn absolute(&self, namespace: &Namespace, id: &ConceptId, rel: &Path) -> Result<PathBuf> {
+        let path = self.root.join(rel);
         // Defensive: never trust a joined path, even one the ConceptId parser vouches for.
         ensure!(
             path.starts_with(self.root.join(namespace.as_dir_name())),
@@ -145,7 +122,7 @@ impl LocalArgosy {
                 )
             }
         );
-        Ok((rel, path))
+        Ok(path)
     }
 
     /// Writes `concept` at `id` in `namespace`, creating parent directories
@@ -159,14 +136,28 @@ impl LocalArgosy {
         id: &ConceptId,
         concept: &Concept,
     ) -> Result<PathBuf> {
-        let (rel, path) = self.resolve_path(&namespace, id)?;
-        // Memory is the only namespace that auto-fills the OKF `type` instead of rejecting.
-        let concept = if namespace == Namespace::Memory {
-            with_memory_type(concept)?
-        } else {
-            concept.clone()
-        };
-        if let Some(err) = contract_violation(&namespace, &rel, &concept) {
+        self.write_concept_expecting(namespace, id, concept, Expect::Any)
+            .map(|written| self.root.join(&written.path))
+    }
+
+    /// [`LocalArgosy::write_concept`] refusing to overwrite what does not
+    /// match `expect`.
+    ///
+    /// Check-then-write: the file is read and compared before anything is
+    /// written, so two *processes* can still race here. One process's
+    /// sessions are serialised by the MCP server's own lock; across
+    /// processes only the store checks an expectation atomically.
+    pub fn write_concept_expecting(
+        &self,
+        namespace: Namespace,
+        id: &ConceptId,
+        concept: &Concept,
+        expect: Expect,
+    ) -> Result<Written> {
+        let (rel, concept) = prepare_write(&namespace, id, concept)?;
+        let path = self.absolute(&namespace, id, &rel)?;
+        let found = file_digest(&path)?;
+        if let Some(err) = unmet(expect, id, found) {
             return Err(err);
         }
         if let Some(parent) = path.parent() {
@@ -175,7 +166,13 @@ impl LocalArgosy {
             })?;
         }
         concept.to_file(&path)?;
-        Ok(path)
+        let stored = concept.to_string();
+        Ok(Written {
+            path: file_path(id),
+            digest: Digest::of(stored.as_bytes()),
+            bytes: stored.len() as u64,
+            created: found.is_none(),
+        })
     }
 
     /// Deletes the concept at `id` in `namespace`, pruning now-empty parent
@@ -184,30 +181,26 @@ impl LocalArgosy {
     /// A directory-form skill's entry point alone is refused (remove the whole skill
     /// directory instead); file-form entry points delete normally.
     pub fn delete_concept(&self, namespace: Namespace, id: &ConceptId) -> Result<()> {
+        self.delete_concept_expecting(namespace, id, Expect::Any)
+            .map(drop)
+    }
+
+    /// [`LocalArgosy::delete_concept`] refusing to remove what does not match
+    /// `expect`; as check-then-write as [`LocalArgosy::write_concept_expecting`].
+    pub fn delete_concept_expecting(
+        &self,
+        namespace: Namespace,
+        id: &ConceptId,
+        expect: Expect,
+    ) -> Result<Deleted> {
         let (rel, path) = self.resolve_path(&namespace, id)?;
-        if !path.is_file() {
-            return ConceptNotFoundSnafu { id: id.clone() }.fail();
+        let found = file_digest(&path)?;
+        if let Some(err) = unmet(expect, id, found) {
+            return Err(err);
         }
-        if namespace == Namespace::Skill
-            && let Ok(inner) = rel.strip_prefix("skill")
-            && inner.components().count() == 2
-            && is_skill_entry_point(inner)
-        {
-            // No argosy write API removes a whole skill directory, so the error must say what
-            // to do out-of-band.
-            let skill_dir = path.parent().unwrap_or(&path);
-            return NamespaceContractViolationSnafu {
-                requirement: "SKL-2",
-                detail: format!(
-                    "deleting `{rel:?}` alone would orphan the directory-form skill; \
-                     remove the whole directory `{}` instead (out-of-band — no argosy \
-                     API deletes skill directories)",
-                    skill_dir.display()
-                ),
-            }
-            .fail();
-        }
+        check_delete(&namespace, id, &rel, found.is_some())?;
         fs::remove_file(&path).context(IoSnafu { path: path.clone() })?;
+        let digest = found.expect("check_delete refused a missing file");
 
         let ns_root = self.root.join(namespace.as_dir_name());
         let mut dir = path.parent();
@@ -220,7 +213,10 @@ impl LocalArgosy {
             }
             dir = d.parent();
         }
-        Ok(())
+        Ok(Deleted {
+            path: file_path(id),
+            digest,
+        })
     }
 
     /// Writes a concept under `memory/`; see [`LocalArgosy::write_concept`].
@@ -271,6 +267,20 @@ impl LocalArgosy {
         new_id: &ConceptId,
         description_override: Option<&str>,
     ) -> Result<Promotion> {
+        self.promote_memory_expecting(source, target, new_id, description_override, Expect::Any)
+    }
+
+    /// [`LocalArgosy::promote_memory`] refusing a `source` that no longer
+    /// matches `expect`: the draft is computed from the version the caller
+    /// saw. The target must be absent either way.
+    pub fn promote_memory_expecting(
+        &self,
+        source: &ConceptId,
+        target: PromotionTarget,
+        new_id: &ConceptId,
+        description_override: Option<&str>,
+        expect: Expect,
+    ) -> Result<Promotion> {
         let source_rel = source.to_relative_path();
         let under_memory = matches!(
             source_rel.components().next(),
@@ -286,31 +296,17 @@ impl LocalArgosy {
         let Some(source_bytes) = self.read(&source_rel)? else {
             return ConceptNotFoundSnafu { id: source.clone() }.fail();
         };
+        if let Some(err) = unmet(expect, source, Some(Digest::of(&source_bytes))) {
+            return Err(err);
+        }
         let source_concept = Concept::from_bytes(&source_bytes, &source_path)?;
-
-        let (target_ns, description) = match target {
-            PromotionTarget::Document => (
-                Namespace::Document,
-                description_override
-                    .map(str::to_string)
-                    .or_else(|| source_concept.description().map(str::to_string)),
-            ),
-            PromotionTarget::StyleguideRule => {
-                let description = description_override
-                    .map(str::to_string)
-                    .or_else(|| source_concept.description().map(str::to_string));
-                ensure!(
-                    description.as_deref().is_some_and(|d| !d.trim().is_empty()),
-                    NamespaceContractViolationSnafu {
-                        requirement: "STG-3",
-                        detail: "a promoted styleguide rule needs a `description` (STG-3); \
-                                 the memory note has none and no override was given"
-                            .to_string(),
-                    }
-                );
-                (Namespace::Styleguide, description)
-            }
-        };
+        let (target_ns, drafted) = promotion_draft(
+            source,
+            &source_rel,
+            &source_concept,
+            target,
+            description_override,
+        )?;
 
         // No silent overwrites: a collision is an error.
         let (_, new_path) = self.resolve_path(&target_ns, new_id)?;
@@ -318,52 +314,8 @@ impl LocalArgosy {
             !new_path.exists(),
             ConceptExistsSnafu { id: new_id.clone() }
         );
-
-        let mut frontmatter = source_concept.frontmatter().clone();
-        if target == PromotionTarget::StyleguideRule {
-            frontmatter.insert(
-                Value::String("type".to_string()),
-                Value::String(crate::styleguide::TYPE.to_string()),
-            );
-        }
-        if let Some(description) = description {
-            frontmatter.insert(
-                Value::String("description".to_string()),
-                Value::String(description),
-            );
-        }
-        // Provenance: append, never replace — existing entries are preserved.
-        let provenance = {
-            let mut entry = Mapping::new();
-            entry.insert(
-                Value::String("resource".to_string()),
-                Value::String(source_rel.to_string_lossy().replace('\\', "/")),
-            );
-            Value::Mapping(entry)
-        };
-        match frontmatter.get_mut("sources") {
-            Some(Value::Sequence(sources)) => sources.push(provenance),
-            // A hand-edited `sources` scalar must be surfaced, not silently replaced.
-            Some(_) => {
-                return ValidationSnafu {
-                    reason: format!(
-                        "cannot promote `{source}`: its `sources` frontmatter is not a \
-                         list — fix the memory concept before promoting"
-                    ),
-                }
-                .fail();
-            }
-            None => {
-                frontmatter.insert(
-                    Value::String("sources".to_string()),
-                    Value::Sequence(vec![provenance]),
-                );
-            }
-        }
-
-        let drafted = Concept::new(frontmatter, source_concept.body().to_string())?;
         // Reserved-filename, prefix, and namespace-contract checks apply to the draft too.
-        self.write_concept(target_ns, new_id, &drafted)?;
+        self.write_concept_expecting(target_ns, new_id, &drafted, Expect::Absent)?;
 
         Ok(Promotion {
             source_id: source.clone(),
@@ -371,4 +323,16 @@ impl LocalArgosy {
             drafted,
         })
     }
+}
+
+/// The digest of the file at `path`; `None` when no plain file sits there.
+fn file_digest(path: &Path) -> Result<Option<Digest>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    fs::read(path)
+        .map(|bytes| Some(Digest::of(&bytes)))
+        .context(IoSnafu {
+            path: path.to_path_buf(),
+        })
 }

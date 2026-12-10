@@ -79,8 +79,7 @@ pub struct GetSkillParams {
     pub name: String,
 }
 
-/// Single-path read/delete parameters (`read_memory`, `delete_memory`,
-/// `delete_rule`, `delete_document`).
+/// `read_memory` parameters.
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
 pub struct ReadPathParams {
     /// The project root to operate on.
@@ -88,6 +87,21 @@ pub struct ReadPathParams {
     /// Bundle-relative concept path including the namespace prefix, e.g.
     /// `memory/gotchas`.
     pub path: String,
+}
+
+/// Delete parameters (`delete_memory`, `delete_rule`, `delete_document`).
+#[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+pub struct DeleteParams {
+    /// The project root to operate on.
+    pub cwd: PathBuf,
+    /// Bundle-relative concept path including the namespace prefix, e.g.
+    /// `memory/gotchas`.
+    pub path: String,
+    /// The concept's `digest` as last read, to refuse deleting a version
+    /// nobody saw. Omit to use the digest this session last read or wrote
+    /// for the path — or, when the session never touched it, to delete
+    /// whatever is there.
+    pub expected_digest: Option<String>,
 }
 
 /// `read` parameters: one concept from any active argosy, optionally sliced
@@ -120,6 +134,11 @@ pub struct WriteParams {
     pub path: String,
     /// Full concept content: YAML frontmatter followed by the markdown body.
     pub content: String,
+    /// The concept's `digest` as last read, to refuse overwriting a version
+    /// nobody saw. Omit to use the digest this session last read or wrote
+    /// for the path — or, when the session never touched it, to overwrite
+    /// whatever is there (the old version stays in history).
+    pub expected_digest: Option<String>,
 }
 
 /// Styleguide promotion targets accepted by the `promote` tool.
