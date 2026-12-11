@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/craft-build/argosy/compare/v0.9.3...v0.10.0) - 2026-12-11
+
+### Added
+
+- *(store)* [**breaking**] remove SQLite and the old checkout code, and add `argosy cleanup`
+- *(mcp)* fetch passages, sections and outlines, and edit memory in place
+- *(store)* [**breaking**] cut the CLI and MCP over to the store, with migration, export and import
+- *(store)* [**breaking**] pull, update, remove and sync into the store
+- *(store)* [**breaking**] edit the local argosy through the store, with digests and history
+- *(store)* add the project engine
+- *(store)* search segments with SQLite's vector and BM25 rankings
+- *(index)* [**breaking**] give passages byte ranges and complete the model identity
+- *(bundle)* [**breaking**] read a bundle from a directory or a pack
+- *(store)* clean up stale index segments after 30 days
+- *(store)* embed in batches with progress and a resumable journal
+- *(store)* record vector width in the segment; add ModelIdentity and lexical-only mode
+- *(store)* [**breaking**] store the whole pin in the manifest
+- *(store)* [**breaking**] keep local versions by age as well as count
+- *(store)* [**breaking**] compute local edits under the lock
+- *(store)* add the machine-wide store foundation
+
+### Fixed
+
+- *(store)* tell kill-test children apart when Windows reuses a process id
+- *(store)* wait out readers when replacing a file on Windows
+- *(store)* satisfy clippy on the foundation
+
+### Other
+
+- *(deps)* update dependencies
+- add the store design and implementation plan
+- add Argosy website and Pages workflow
+
 ## [0.9.3](https://github.com/craft-build/argosy/compare/v0.9.2...v0.9.3) - 2026-12-08
 
 ### Fixed
