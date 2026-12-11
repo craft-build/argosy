@@ -7,7 +7,7 @@ repository = "https://github.com/craft-build/argosy"
 license = "Apache-2.0"
 
 [dependencies]
-animist = { version = "0.10.0", default-features = false, features = [
+animist = { version = "0.10", default-features = false, features = [
   "bedrock",
   "tract",
   "tract-metal",

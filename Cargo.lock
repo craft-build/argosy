@@ -33,9 +33,9 @@ dependencies = [
 
 [[package]]
 name = "animist"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc43f8e077187e17ddbfd40a18a7fe82997c269c83831c9c1d9fdbbf06cb385c"
+checksum = "3e846df44173d58546cb2415a8eb1765ed23f936a80fe4cc178387f7028635f7"
 dependencies = [
  "anyhow",
  "arc-handle",
