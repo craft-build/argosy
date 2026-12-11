@@ -20,4 +20,4 @@ pub(crate) use manifest::{is_real_dir, is_safe_bundle_name};
 pub use namespace::Namespace;
 pub use validation::{Finding, Severity, ValidationReport};
 
-pub(crate) use source::{BundleFiles, EntryKind, Source, error_path};
+pub(crate) use source::{BundleFiles, EntryKind, Source, Staged, error_path};

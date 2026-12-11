@@ -40,7 +40,9 @@ pub use concept::{Concept, ConceptId};
 pub use config::Config;
 pub use error::{Error, Result};
 pub use harness::{Harness, ReviewerSetup, setup_reviewer};
-pub use local::{Deleted, LocalArgosy, Promotion, PromotionTarget, StoredArgosy, Written};
+pub use local::{
+    Deleted, Imported, LocalArgosy, Promotion, PromotionTarget, StoredArgosy, Written,
+};
 pub use package::{ImportReport, PackageFormat, PackageOptions, PackageReport};
 pub use skill::{Skill, SkillForm};
 pub use styleguide::StyleguideRule;

@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn write_and_read_memory_round_trip() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let content = "---\ntype: Session Note\ndescription: learned\n---\n# N\n\nBody.\n";
         let out = rig
             .state
@@ -41,7 +41,7 @@ fn write_and_read_memory_round_trip() {
 /// A memory write without a usable frontmatter `type` is auto-filled as `type: Memory`.
 #[test]
 fn write_memory_auto_fills_missing_type() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let out = rig
             .state
             .write_memory(WriteParams {
@@ -77,7 +77,7 @@ fn write_memory_auto_fills_missing_type() {
 /// Staleness regression: writes are searchable and deletions vanish within the same session.
 #[test]
 fn write_then_search_and_delete_then_search_are_immediately_visible() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let content = "---\ntype: Session Note\ndescription: Zinc whisker relay failures.\n---\n\
          Zinc whiskers bridge relays after humid summers.\n";
         let out = rig
@@ -151,7 +151,7 @@ fn write_then_search_and_delete_then_search_are_immediately_visible() {
 /// An update must say `updated` — silent destruction is never silent.
 #[test]
 fn rewriting_an_existing_concept_reports_updated_not_created() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let first = "---\ntype: Session Note\ndescription: one\n---\nOne.\n";
         let out = rig
             .state
@@ -208,53 +208,16 @@ fn assert_degraded(out: WriteReport) {
     assert!(note.contains("embedding model unavailable"), "got {note}");
 }
 
-/// The degraded path: with the embedding model unavailable, the write still lands
-/// and the report says `indexed: false` with an actionable error.
+/// The degraded path: with the embedding model unavailable, the write still
+/// lands, BM25 finds it, and the report says `indexed: false` with an
+/// actionable error.
 #[test]
 fn write_with_a_failing_embedder_still_writes_and_reports_not_indexed() {
-    use crate::index::Index;
-    use crate::index::tests::MemStore;
-
-    // The directory arm.
-    let local = fixture_copy("valid-acme-billing");
-    let local_root = local.path().to_path_buf();
-    let mut state: McpState<FailingEmbedder, MemStore> = McpState::new(Arc::new(move |_root| {
-        let context = ProjectContext::open(&local_root, [])?;
-        Ok(ProjectSession::new(
-            context,
-            Index::new(FailingEmbedder, MemStore::new()),
-        ))
-    }));
-    let out = state
-        .write_memory(WriteParams {
-            cwd: project(),
-            path: "memory/offline-write".to_string(),
-            content: offline_content().to_string(),
-            expected_digest: None,
-        })
-        .unwrap();
-    assert_degraded(out);
-    assert!(local.path().join("memory/offline-write.md").is_file());
-
-    // The store arm: the edit is committed, BM25 finds it, and the report says why.
-    // A fresh fixture: the directory above now holds the note too.
-    drop(state);
-    let local = fixture_copy("valid-acme-billing");
-    let scratch = tempfile::tempdir().unwrap();
-    let store = Store::open(scratch.path().join("store")).unwrap();
-    let edits: Vec<Edit> = pack_files(local.path())
-        .unwrap()
-        .into_iter()
-        .map(|file| Edit::Put {
-            file,
-            expect: Expect::Any,
-        })
-        .collect();
-    store.commit_local_edits("p", edits).unwrap();
-    let opened = store.clone();
-    let mut state: McpState<FailingEmbedder, MemStore> = McpState::new(Arc::new(move |_root| {
-        let engine = ProjectEngine::open(&opened, "p", FailingEmbedder, EngineSettings::default())?;
-        ProjectSession::on_store(engine)
+    let rig = rig();
+    let store = rig.store().clone();
+    let mut state: McpState<FailingEmbedder> = McpState::new(Arc::new(move |_root| {
+        let engine = ProjectEngine::open(&store, SLUG, FailingEmbedder, EngineSettings::default())?;
+        ProjectSession::new(engine)
     }));
     let out = state
         .write_memory(WriteParams {
@@ -266,15 +229,17 @@ fn write_with_a_failing_embedder_still_writes_and_reports_not_indexed() {
         .unwrap();
     assert_degraded(out);
     assert_eq!(
-        crate::StoredArgosy::open(&store, "p")
-            .unwrap()
-            .read("memory/offline-write.md")
-            .unwrap(),
-        Some(offline_content().as_bytes().to_vec()),
+        rig.local_bytes("memory/offline-write.md").unwrap(),
+        offline_content().as_bytes().to_vec(),
         "the edit is committed"
     );
-    let mut reader =
-        ProjectEngine::open(&store, "p", FailingEmbedder, EngineSettings::default()).unwrap();
+    let mut reader = ProjectEngine::open(
+        rig.store(),
+        SLUG,
+        FailingEmbedder,
+        EngineSettings::default(),
+    )
+    .unwrap();
     let hits = reader
         .search(&crate::index::Query::unscoped("offline write", 10))
         .unwrap();
@@ -287,7 +252,7 @@ fn write_with_a_failing_embedder_still_writes_and_reports_not_indexed() {
 
 #[test]
 fn write_memory_rejects_reserved_and_escape_paths() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         rig.state
             .write_memory(WriteParams {
                 cwd: project(),
@@ -317,7 +282,7 @@ fn write_memory_rejects_reserved_and_escape_paths() {
 
 #[test]
 fn delete_memory_removes_the_concept() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let out = rig
             .state
             .delete_memory(DeleteParams {
@@ -346,7 +311,7 @@ fn delete_memory_removes_the_concept() {
 
 #[test]
 fn write_and_delete_rule_with_contract_checks() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let rule = "---\n\
          type: Styleguide Rule\n\
          description: Prefer sleep over polling.\n\
@@ -396,7 +361,7 @@ fn write_and_delete_rule_with_contract_checks() {
 
 #[test]
 fn write_and_delete_document_round_trip() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let content =
             "---\ntype: Decision\ndescription: Cache responses.\n---\n# Decision\n\nWe cache.\n";
         let out = rig
@@ -462,7 +427,7 @@ fn write_and_delete_document_round_trip() {
 /// Staleness regression for documents: writes and deletes are visible within the same session.
 #[test]
 fn write_then_search_and_delete_then_search_documents_are_visible() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let content = "---\ntype: Reference\ndescription: Zinc whisker relay failures.\n---\n\
          Zinc whiskers bridge relays after humid summers.\n";
         let out = rig
@@ -535,7 +500,7 @@ fn write_then_search_and_delete_then_search_documents_are_visible() {
 
 #[test]
 fn write_document_rejects_untyped_reserved_and_escape_paths() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         for (path, content) in [
             ("../escape", "# Just prose\n"),
             ("document/index", "---\ntype: Note\n---\nx\n"), // index.md is reserved

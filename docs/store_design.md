@@ -200,17 +200,19 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 
 ## What is built
 
-`src/store/` holds the format, scopes, locks, atomic writes, cleanup, both search legs, the project engine, and pull, update, remove and sync on the store: about 6,200 lines, plus 7,300 lines of tests under `src/store/tests/`. It needs no new dependency. **Nothing in the CLI or `argosy mcp` uses it yet**, so it changes no behaviour: both still open directories until the cutover. The one thing that reaches it is the MCP session, which has a store-backed form (`ProjectSession::on_store`) that the write tests run on alongside the directory form; the digest protocol that form needs is on the directory one too.
+`src/store/` holds the format, scopes, locks, atomic writes, cleanup, both search legs, the project engine, pull, update, remove and sync on the store, the migration from the files earlier versions kept, and `import`: about 7,000 lines, plus 7,800 lines of tests under `src/store/tests/`. It needs no new dependency. **The CLI and `argosy mcp` open the store and nothing else**: `argosy::store::Project` opens a project root against the user's store, bringing over what an earlier argosy installed there on first use, and every command works from what it returns.
 
 | Included | Not included yet |
 |---|---|
-| Packs, index segments, manifests | Wiring the CLI and the MCP factory to the engine and to `store::imports` |
-| Scopes, locks, shared storage, cleanup | Migration from today's files |
-| Local edits with conflict detection and history: `StoredArgosy`, `history`, `read_version` | Partial-fetch tools |
-| Vector reuse, batched embedding with a resumable journal, export, sidecar comparison | |
+| Packs, index segments, manifests | Partial-fetch tools (the next PR) |
+| Scopes, locks, shared storage, cleanup | Removing SQLite and the old checkout code (one release after the cutover) |
+| Local edits with conflict detection and history: `StoredArgosy`, `history`, `read_version` | |
+| Vector reuse, batched embedding with a resumable journal, `export`, `import`, sidecar comparison | |
 | BM25 and vector search over segments, with SQLite's rankings | |
 | The project engine: open, refresh, build, search, status and eval over a project's bundles | |
 | Pull, update, remove and sync into the store (`store::imports`), with `argosy.lock` written back from the manifest | |
+| The migration: a project's old `default` directory and checkouts, and the old global checkouts, copied, verified against the originals, listed in one commit and renamed aside | |
+| The CLI and the MCP server on the engine: `index *`, `mcp`, `catalog` from manifests, `init` into the store | |
 
 **Tested in CI on Linux, macOS and Windows:**
 - The store tests run on all three, including a run that kills writer and indexer processes at random while readers check every pack and index.
@@ -218,6 +220,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 - The tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point, and both legs give SQLite's hits, scores and order on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`.
 - The engine's reconcile and search scenarios run on all three, including two processes that open a new project together and embed each passage once. Its search gives the fusion of the two legs over the same corpora, and its hit mapping and depth are checked against SQLite's end to end: vec0's float noise can split an exact tie that the store keeps, so the fused comparison scores SQLite's legs as the store scores them.
 - An edit through `StoredArgosy` is visible to a second process's already-open engine on its next search, and 60 edits of one note leave the store within the retention rule: the current pack, the kept previous ones, at most two segments per pack, and no journal of a finished build.
+- The migration, against the layout an earlier argosy leaves: an empty project, a local bundle of memory only, checkouts with and without pins, a damaged checkout, a `default` an older argosy writes into again, and globals. A child process is stopped after the local pack is written, before the manifest commit, before the rename and before the lockfile: each time the old layout is intact or the store is complete, never a mix, and the next open finishes the move. Up to four processes migrate one project at once, and exporting the result gives a byte-identical copy of the original files.
 - The `pull.rs` and `tests/cli/imports.rs` scenarios run against the store: a verified sidecar, a refused tampered one, a pin that wins over the remote's head, a force-pushed pin, the update's counts and review diff, a pin that moved under a prepared update, carried pins, drift, a pack that went missing and one that was tampered with. An update is stopped at each step in turn (after the clone, after the clone is read, after the pack is written, after the manifest is committed, after the lockfile) and the store holds the old version or the new one every time; updaters and a sync are also killed at random while a reader checks the same.
 
 **Not tested:**
@@ -230,6 +233,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 - Each local edit rewrites that project's pack and index. Measured on a 1,000-passage local argosy (release build, mock model, three runs): the commit takes a median of 21 ms (p90 22 ms) and the commit plus the indexing its own call does a median of 66-67 ms (p90 70 ms), against the plan's gate of about 200 ms. A first full build of those 1,000 passages takes 165-190 ms. Of the 45 ms of indexing, some is spent twice: each edit builds a lexical-only segment and then the vectors one, and both chunk the bundle's passages and rebuild its word postings. Letting the vectors build reuse the lexical-only segment's postings is the next cheap step; splitting the local bundle's index, which the segment format allows, is the one after that. Both wait for an argosy that needs them.
 - The engine checks each imported pack against its own file table when it first loads it, once per process, so a tampered import is excluded before a segment built for it is served. That is one hash pass over the imports' content at open, which a checkout's integrity check cost at every open before; a bundle that stays loaded is not checked again, and the local bundle is not checked here at all, since each of its writes reads back the whole pack.
 - Network drives are not supported, because their locks and renames are unreliable.
+- Two argosy versions on one machine: after the rename the older one cannot read the project's bundle, and whatever it writes into `default/` again is merged (files the store lacks) or reported (files that differ) on the next open. It never loses data, but it is not a supported pairing beyond the upgrade.
 
 ## Build order
 

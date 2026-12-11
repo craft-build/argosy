@@ -1,7 +1,6 @@
 //! `init` and `validate` tests.
 
 use std::fs;
-use std::path::Path;
 use tempfile::TempDir;
 
 use predicates::prelude::*;
@@ -34,7 +33,7 @@ fn init_creates_a_bundle_that_validates_clean() {
 
 #[test]
 fn init_current_directory_and_json_output() {
-    // No path: the `default` bundle under the state dir, keyed by slug (name + path hash).
+    // No path: the project's local bundle in the store, keyed by slug (name + path hash).
     let scratch = TempDir::new().unwrap();
     let target = scratch.path().join("cwd-test");
     fs::create_dir_all(&target).unwrap();
@@ -50,19 +49,70 @@ fn init_current_directory_and_json_output() {
     let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(created["name"], "cwd-test");
     assert_eq!(created["argosy_version"], "0.1.0");
-    let path = created["path"].as_str().unwrap();
+    // A bundle directory is no longer reported: there is none to report.
+    let slug = created["slug"].as_str().unwrap();
+    assert!(slug.starts_with("cwd-test-"), "{created}");
+    assert!(created.get("path").is_none(), "{created}");
     assert!(
-        path.contains("argosy/projects/cwd-test-") && path.ends_with("/default"),
-        "state-dir layout: {path}"
+        project_dir(&xdg, &target).join("MANIFEST").is_file(),
+        "the store lists the project"
     );
-    assert!(Path::new(path).join("argosy.md").is_file());
     assert!(!target.join(".argosy").exists());
+    // The project tree and the old slot hold no bundle directory.
+    assert!(
+        !state(&xdg)
+            .join("projects")
+            .join(slug)
+            .join("default")
+            .exists()
+    );
 
     argosy_bin()
-        .args(["validate", path])
+        .args(["validate"])
+        .current_dir(&target)
+        .env("XDG_STATE_HOME", &xdg)
         .assert()
         .success()
         .stdout(predicate::str::contains("OK: cwd-test 0.1.0"));
+}
+
+#[test]
+fn init_in_the_store_refuses_a_second_local_bundle() {
+    let scratch = TempDir::new().unwrap();
+    let target = scratch.path().join("twice");
+    fs::create_dir_all(&target).unwrap();
+    let xdg = xdg_state_home(&scratch);
+    argosy_bin()
+        .args(["init"])
+        .current_dir(&target)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success();
+    argosy_bin()
+        .args(["init"])
+        .current_dir(&target)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "`twice` is already this project's local bundle",
+        ));
+}
+
+#[test]
+fn validate_without_a_path_needs_a_local_bundle() {
+    let scratch = TempDir::new().unwrap();
+    let target = scratch.path().join("bare");
+    fs::create_dir_all(&target).unwrap();
+    argosy_bin()
+        .args(["validate"])
+        .current_dir(&target)
+        .env("XDG_STATE_HOME", xdg_state_home(&scratch))
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("argosy init"));
 }
 
 #[test]

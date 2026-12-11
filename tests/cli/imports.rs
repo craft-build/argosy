@@ -4,12 +4,11 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use argosy::lockfile::Lockfile;
+use argosy::store::imports::Scope;
 use predicates::prelude::*;
 
 use tempfile::TempDir;
-
-use argosy::lockfile::Lockfile;
-use argosy::pull;
 
 use super::common::*;
 
@@ -56,14 +55,13 @@ fn head_sha(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A project cwd plus its isolated XDG state home and store, and a book
-/// repo whose first commit already carries a skill file.
+/// A project cwd plus its isolated XDG state home, and a book repo whose
+/// first commit already carries a skill file.
 struct Setup {
     scratch: TempDir,
     project: std::path::PathBuf,
     xdg: std::path::PathBuf,
     repo: std::path::PathBuf,
-    store: std::path::PathBuf,
 }
 
 impl Setup {
@@ -78,18 +76,36 @@ impl Setup {
         let project = scratch.path().join("project");
         fs::create_dir_all(&project).unwrap();
         let xdg = xdg_state_home(&scratch);
-        let store = pull::project_argosy_dir_at(&xdg.join("argosy"), &project);
         Self {
             scratch,
             project,
             xdg,
             repo,
-            store,
         }
     }
 
     fn url(&self) -> &str {
         self.repo.to_str().unwrap()
+    }
+
+    /// The project's directory in the store: its manifest and `argosy.lock`.
+    fn store(&self) -> std::path::PathBuf {
+        project_dir(&self.xdg, &self.project)
+    }
+
+    /// What the manifest lists for an import, when it lists it.
+    fn import(&self, name: &str) -> Option<argosy::store::Import> {
+        store(&self.xdg)
+            .manifest(&Scope::project(slug(&self.project)))
+            .unwrap()
+            .imports
+            .get(name)
+            .cloned()
+    }
+
+    /// The pack file an import is stored as.
+    fn pack(&self, name: &str) -> std::path::PathBuf {
+        pack_path(&self.xdg, &self.project, name)
     }
 
     fn argosy(&self) -> assert_cmd::Command {
@@ -111,7 +127,7 @@ fn pull_records_a_pin_in_the_lockfile() {
         .success()
         .stdout(predicate::str::contains("\"commit\""));
 
-    let lock = Lockfile::load(&setup.store).unwrap();
+    let lock = Lockfile::load(&setup.store()).unwrap();
     let entry = lock.entry("company-rules").unwrap();
     assert_eq!(entry.url, setup.url());
     assert_eq!(entry.commit, head_sha(&setup.repo));
@@ -133,9 +149,9 @@ fn pull_reproduces_the_pin_when_the_checkout_is_missing() {
     fs::write(setup.repo.join("skill/one.md"), "new line\n").unwrap();
     commit(&setup.repo, "two");
 
-    // …and the checkout disappears: re-pulling reproduces the pinned
-    // commit, not the new HEAD.
-    fs::remove_dir_all(setup.store.join("company-rules")).unwrap();
+    // …and its pack disappears: re-pulling reproduces the pinned commit,
+    // not the new HEAD.
+    fs::remove_file(setup.pack("company-rules")).unwrap();
     setup
         .argosy()
         .args(["pull", setup.url(), "company-rules"])
@@ -143,11 +159,12 @@ fn pull_reproduces_the_pin_when_the_checkout_is_missing() {
         .success();
 
     assert_eq!(
-        pull::checkout_head_commit(&setup.store.join("company-rules")).as_deref(),
-        Some(pinned.as_str()),
+        setup.import("company-rules").unwrap().pin.commit,
+        pinned,
         "the pin wins over the remote's HEAD"
     );
-    let lock = Lockfile::load(&setup.store).unwrap();
+    assert!(setup.pack("company-rules").is_file(), "the pack is back");
+    let lock = Lockfile::load(&setup.store()).unwrap();
     assert_eq!(lock.entry("company-rules").unwrap().commit, pinned);
 }
 
@@ -163,7 +180,7 @@ fn pull_refuses_a_pinned_name_from_a_different_url() {
     let other = setup.scratch.path().join("other-remote");
     copy_dir(&fixture("valid-acme-billing"), &other);
     git_commit_all(&other);
-    fs::remove_dir_all(setup.store.join("company-rules")).unwrap();
+    fs::remove_file(setup.pack("company-rules")).unwrap();
 
     setup
         .argosy()
@@ -195,7 +212,7 @@ fn update_previews_then_applies_the_reviewed_change() {
         .stdout(predicate::str::contains("-old line"))
         .stdout(predicate::str::contains("+new line"))
         .stdout(predicate::str::contains("dry run"));
-    let lock = Lockfile::load(&setup.store).unwrap();
+    let lock = Lockfile::load(&setup.store()).unwrap();
     assert_ne!(lock.entry("company-rules").unwrap().commit, second);
 
     // Applied: the pin moves and the lockfile says so.
@@ -205,17 +222,15 @@ fn update_previews_then_applies_the_reviewed_change() {
         .assert()
         .success()
         .stdout(predicate::str::contains("moved the pin"));
+    assert_eq!(setup.import("company-rules").unwrap().pin.commit, second);
     assert_eq!(
-        pull::checkout_head_commit(&setup.store.join("company-rules")).as_deref(),
-        Some(second.as_str())
-    );
-    assert_eq!(
-        Lockfile::load(&setup.store)
+        Lockfile::load(&setup.store())
             .unwrap()
             .entry("company-rules")
             .unwrap()
             .commit,
-        second
+        second,
+        "the lockfile follows the manifest"
     );
 
     // No change left.
@@ -251,36 +266,35 @@ fn update_refuses_to_move_a_pin_without_confirmation() {
         ));
 
     assert_eq!(
-        pull::checkout_head_commit(&setup.store.join("company-rules")).as_deref(),
-        Some(first.as_str()),
+        setup.import("company-rules").unwrap().pin.commit,
+        first,
         "the refusal moved nothing"
     );
 }
 
 #[test]
-fn remove_deletes_the_checkout_its_stamp_and_its_pin() {
+fn remove_drops_the_entry_its_pin_and_its_pack() {
     let setup = Setup::new();
     setup
         .argosy()
         .args(["pull", setup.url(), "company-rules"])
         .assert()
         .success();
+    let pack = setup.pack("company-rules");
+    assert!(pack.is_file());
 
     setup
         .argosy()
         .args(["remove", "company-rules"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("removed"))
-        .stdout(predicate::str::contains("pin dropped"));
+        .stdout(predicate::str::contains("removed `company-rules`"));
 
-    assert!(!setup.store.join("company-rules").exists());
+    // No other project lists the pack, so its storage goes too.
+    assert!(!pack.exists(), "the pack is freed");
+    assert!(setup.import("company-rules").is_none());
     assert!(
-        !pull::import_integrity_stamp(&setup.store.join("company-rules")).exists(),
-        "the stamp beside the checkout is gone too"
-    );
-    assert!(
-        Lockfile::load(&setup.store)
+        Lockfile::load(&setup.store())
             .unwrap()
             .entry("company-rules")
             .is_none()
@@ -291,7 +305,7 @@ fn remove_deletes_the_checkout_its_stamp_and_its_pin() {
         .args(["remove", "company-rules"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no checkout"));
+        .stderr(predicate::str::contains("no import"));
 }
 
 #[test]
@@ -302,8 +316,8 @@ fn sync_materializes_carried_pins_and_reports_drift() {
         .args(["pull", machine_a.url(), "company-rules"])
         .assert()
         .success();
-    let carried = machine_a.store.join("argosy.lock");
-    let first_pin = Lockfile::load(&machine_a.store)
+    let carried = machine_a.store().join("argosy.lock");
+    let first_pin = Lockfile::load(&machine_a.store())
         .unwrap()
         .entry("company-rules")
         .unwrap()
@@ -319,9 +333,9 @@ fn sync_materializes_carried_pins_and_reports_drift() {
         .stdout(predicate::str::contains("pulled"))
         .stdout(predicate::str::contains("company-rules"));
     assert_eq!(
-        pull::checkout_head_commit(&machine_b.store.join("company-rules")).as_deref(),
-        Some(first_pin.commit.as_str()),
-        "sync clones at the pin, not at HEAD"
+        machine_b.import("company-rules").unwrap().pin.commit,
+        first_pin.commit,
+        "sync fetches at the pin, not at HEAD"
     );
 
     // …and is at pin on a second run.
@@ -376,11 +390,11 @@ fn update_reconciles_a_stale_pin() {
 
     // A pin that disagrees with the checkout (a crash between apply and
     // the lock write leaves exactly this state).
-    let mut lock = Lockfile::load(&setup.store).unwrap();
+    let mut lock = Lockfile::load(&setup.store()).unwrap();
     let mut entry = lock.entry("company-rules").unwrap().clone();
     entry.commit = "0123456789abcdef0123456789abcdef01234567".to_string();
     lock.upsert("company-rules", entry);
-    lock.save(&setup.store).unwrap();
+    lock.save(&setup.store()).unwrap();
 
     setup
         .argosy()
@@ -390,8 +404,10 @@ fn update_reconciles_a_stale_pin() {
         .stdout(predicate::str::contains("already at"))
         .stdout(predicate::str::contains("reconciled the pin"));
 
+    // The manifest is the pin; the lockfile was written back from it.
+    assert_eq!(setup.import("company-rules").unwrap().pin.commit, head);
     assert_eq!(
-        Lockfile::load(&setup.store)
+        Lockfile::load(&setup.store())
             .unwrap()
             .entry("company-rules")
             .unwrap()
@@ -430,18 +446,16 @@ fn packaged_setup(scratch: TempDir) -> Setup {
     let project = scratch.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let xdg = xdg_state_home(&scratch);
-    let store = pull::project_argosy_dir_at(&xdg.join("argosy"), &project);
     Setup {
         scratch,
         project,
         xdg,
         repo,
-        store,
     }
 }
 
 #[test]
-fn sync_reports_integrity_failure_for_a_tampered_worktree() {
+fn sync_reports_integrity_failure_for_a_tampered_pack() {
     let setup = packaged_setup(TempDir::new().unwrap());
     setup
         .argosy()
@@ -449,9 +463,13 @@ fn sync_reports_integrity_failure_for_a_tampered_worktree() {
         .assert()
         .success();
 
-    // Tamper the checkout's worktree (HEAD unmoved): "at pin" alone would
-    // present a book as healthy that the serving path excludes.
-    fs::write(setup.store.join("company-rules/skill/one.md"), "injected\n").unwrap();
+    // Tamper the stored pack: "at pin" alone would present a book as healthy
+    // that the serving path excludes.
+    let pack = setup.pack("company-rules");
+    let mut bytes = fs::read(&pack).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&pack, bytes).unwrap();
 
     setup
         .argosy()
@@ -465,9 +483,11 @@ fn sync_reports_integrity_failure_for_a_tampered_worktree() {
 }
 
 #[test]
-fn sync_fails_loudly_when_a_pin_cannot_be_reproduced() {
+fn sync_fails_loudly_when_a_carried_pin_cannot_be_reproduced() {
     let setup = Setup::new();
-    // A pin for a commit no remote ever had.
+    // A carried lockfile pins a commit no remote ever had.
+    let carried = setup.scratch.path().join("carried");
+    fs::create_dir_all(&carried).unwrap();
     let mut lock = Lockfile::empty();
     lock.upsert(
         "company-rules",
@@ -478,18 +498,28 @@ fn sync_fails_loudly_when_a_pin_cannot_be_reproduced() {
             integrity: "no sidecar".to_string(),
         },
     );
-    lock.save(&setup.store).unwrap();
+    lock.save(&carried).unwrap();
 
     setup
         .argosy()
-        .args(["sync"])
+        .args([
+            "sync",
+            "--from",
+            carried.join("argosy.lock").to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stdout(predicate::str::contains("failed"))
         .stdout(predicate::str::contains("force-pushed"));
 
+    // A failed fetch stores nothing and lists nothing.
+    assert!(setup.import("company-rules").is_none());
     assert!(
-        !setup.store.join("company-rules").exists(),
-        "a failed reproduction leaves no checkout"
+        !state(&setup.xdg).join("store/shared/packs").exists()
+            || fs::read_dir(state(&setup.xdg).join("store/shared/packs"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no pack was written"
     );
 }

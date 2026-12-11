@@ -38,7 +38,7 @@ fn digest_of(bytes: &[u8]) -> crate::store::Digest {
 /// is told what is there now; nothing of the winner's is lost.
 #[test]
 fn two_sessions_that_read_one_note_and_both_write_it_one_wins() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         const PATH: &str = "memory/shared-note";
         let mut a = rig.fresh_state(TrustPolicy::new());
         let mut b = rig.fresh_state(TrustPolicy::new());
@@ -97,7 +97,7 @@ fn two_sessions_that_read_one_note_and_both_write_it_one_wins() {
         );
 
         // And a search through either session sees the final version only.
-        let hits = |state: &mut McpState<MockEmbedder, MemStore>| {
+        let hits = |state: &mut McpState<MockEmbedder>| {
             state
                 .search(SearchParams {
                     cwd: project(),
@@ -122,7 +122,7 @@ fn two_sessions_that_read_one_note_and_both_write_it_one_wins() {
 /// overwrites it, and the old version stays in history.
 #[test]
 fn an_explicit_stale_digest_conflicts_and_an_unread_note_is_overwritten() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         const PATH: &str = "memory/overwritten";
         let mut a = rig.fresh_state(TrustPolicy::new());
         let mut b = rig.fresh_state(TrustPolicy::new());
@@ -159,26 +159,24 @@ fn an_explicit_stale_digest_conflicts_and_an_unread_note_is_overwritten() {
 
         // The store keeps what was overwritten: v2 is the version before the
         // last write, v1 the one before that.
-        if rig.arm() == Arm::Store {
-            let (store, _) = rig.store.as_ref().unwrap();
-            let history = store.history(SLUG).unwrap();
-            let mut versions = Vec::new();
-            for kept in &history {
-                assert!(
-                    kept.changed.iter().any(|p| p == "memory/overwritten.md"),
-                    "only this note was edited: {:?}",
-                    kept.changed
-                );
-                // The version before the note first existed did not have it.
-                if let Some(bytes) = store
-                    .read_version(SLUG, kept.version.pack, "memory/overwritten.md")
-                    .unwrap()
-                {
-                    versions.push(bytes);
-                }
+        let store = rig.store();
+        let history = store.history(SLUG).unwrap();
+        let mut versions = Vec::new();
+        for kept in &history {
+            assert!(
+                kept.changed.iter().any(|p| p == "memory/overwritten.md"),
+                "only this note was edited: {:?}",
+                kept.changed
+            );
+            // The version before the note first existed did not have it.
+            if let Some(bytes) = store
+                .read_version(SLUG, kept.version.pack, "memory/overwritten.md")
+                .unwrap()
+            {
+                versions.push(bytes);
             }
-            assert_eq!(versions, [note("v2").into_bytes(), note("v1").into_bytes()]);
         }
+        assert_eq!(versions, [note("v2").into_bytes(), note("v1").into_bytes()]);
     });
 }
 
@@ -187,7 +185,7 @@ fn an_explicit_stale_digest_conflicts_and_an_unread_note_is_overwritten() {
 /// forever with a version that no longer exists.
 #[test]
 fn a_write_to_a_note_deleted_since_it_was_read_conflicts_once_then_recreates() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let mut a = rig.fresh_state(TrustPolicy::new());
         let mut b = rig.fresh_state(TrustPolicy::new());
 
@@ -283,8 +281,8 @@ fn sessions_writing_different_notes_at_the_same_time_both_succeed() {
         }
     }
 
-    each_rig(|rig| {
-        let states: Vec<McpState<Pausing, MemStore>> = (0..2)
+    with_rig(|rig| {
+        let states: Vec<McpState<Pausing>> = (0..2)
             .map(|_| {
                 rig.fresh_state_with(|| Pausing {
                     inner: MockEmbedder::new(),
@@ -408,7 +406,7 @@ fn a_newer_edit_landing_during_indexing_is_indexed_by_the_same_call() {
         }
     }
 
-    let mut rig = store_rig(TrustPolicy::new());
+    let mut rig = rig_with_trust(TrustPolicy::new());
     // A warm store: the fixture's vectors exist, so the only embedding A's
     // write triggers is its own passage's.
     rig.state.session(project()).unwrap();
@@ -416,7 +414,7 @@ fn a_newer_edit_landing_during_indexing_is_indexed_by_the_same_call() {
     let (release_tx, release_rx) = mpsc::channel();
     let held = Arc::new(Mutex::new(Some(release_rx)));
     let a_embeds = Arc::new(AtomicUsize::new(0));
-    let mut a: McpState<Parked, MemStore> = rig.fresh_state_with({
+    let mut a: McpState<Parked> = rig.fresh_state_with({
         let parked = parked.clone();
         let held = Arc::clone(&held);
         let embeds = Arc::clone(&a_embeds);
@@ -428,7 +426,7 @@ fn a_newer_edit_landing_during_indexing_is_indexed_by_the_same_call() {
         }
     });
     let b_embeds = Arc::new(AtomicUsize::new(0));
-    let mut b: McpState<Counting, MemStore> = rig.fresh_state_with({
+    let mut b: McpState<Counting> = rig.fresh_state_with({
         let embeds = Arc::clone(&b_embeds);
         move || Counting {
             inner: MockEmbedder::new(),
@@ -515,7 +513,7 @@ fn a_newer_edit_landing_during_indexing_is_indexed_by_the_same_call() {
 /// that path is protected by its digest.
 #[test]
 fn a_read_through_the_resource_protocol_protects_the_next_write() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         const URI: &str = "argosy://acme-billing/memory/gotchas";
         const PATH: &str = "memory/gotchas";
         let mut other = rig.fresh_state(TrustPolicy::new());

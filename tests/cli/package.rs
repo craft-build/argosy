@@ -100,6 +100,26 @@ fn package_include_index_ships_the_argosy_cache() {
 }
 
 #[test]
+fn package_defaults_to_the_projects_local_bundle_and_ignores_include_index() {
+    let scratch = TempDir::new().unwrap();
+    let (project, xdg) = fixture_project(&scratch);
+    let dest = scratch.path().join("out");
+    argosy_bin()
+        .args(["package", "--include-index", dest.to_str().unwrap()])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("packaged acme-billing 0.3.1"))
+        .stderr(predicate::str::contains(
+            "`--include-index` has no effect any more",
+        ));
+    assert!(dest.join("argosy.md").is_file());
+    assert!(!dest.join("memory").exists());
+    assert!(!dest.join(".argosy").exists());
+}
+
+#[test]
 fn package_of_broken_bundle_fails_with_validation_errors() {
     let scratch = TempDir::new().unwrap();
     let dest = scratch.path().join("out");

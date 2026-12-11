@@ -1,9 +1,10 @@
-//! The global catalog: a read-only index of every project slot under the user's argosy
-//! state dir, built on demand by [`build`] and regenerated, never hand-edited.
+//! The global catalog: a read-only index of every project the user's store
+//! holds, built on demand by [`build`] from the store's manifests and
+//! regenerated, never hand-edited.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use snafu::ResultExt;
@@ -11,8 +12,11 @@ use snafu::ResultExt;
 use crate::bundle::{Argosy, Namespace};
 use crate::concept::ConceptId;
 use crate::error::{IoSnafu, Result};
+use crate::index::{ChunkConfig, LEXICAL_ONLY_MODEL_ID};
 use crate::pull;
 use crate::skill::Skill;
+use crate::store::imports::Scope;
+use crate::store::{Digest, Origin, Store, specs};
 use crate::styleguide::StyleguideRule;
 
 /// The catalog file name under the state root: `<state>/README.md`.
@@ -21,30 +25,54 @@ pub const CATALOG_FILE: &str = "README.md";
 /// Tunables for [`build`].
 #[derive(Debug, Clone, Default)]
 pub struct CatalogOptions {
-    /// The model identity the current configuration expects; `None` reports
-    /// the store's recorded model without judging it.
+    /// The model identity the current configuration builds vectors for, as
+    /// `index status` reports it; the lexical-only one when it searches
+    /// lexically. `None` reports which bundles have a segment without judging
+    /// which model built it.
     pub expected_model_id: Option<String>,
-    /// The index file name (default: [`pull::INDEX_DB_NAME`]).
-    pub index_db_name: Option<String>,
-    /// The chunking budget, so the staleness preview matches what a build would (re)embed.
-    pub chunk_config: crate::index::ChunkConfig,
+    /// The chunking budget, so the segments judged are the ones a build would
+    /// use.
+    pub chunk_config: ChunkConfig,
 }
 
 impl CatalogOptions {
     /// Derives options from loaded user configuration.
     pub fn from_config(config: &crate::config::Config) -> Self {
+        let lexical = config.index.search_mode == crate::config::SearchModeConfig::Lexical;
+        // Resolved from configuration alone: `status` and the catalog must
+        // never load a model or read credentials to learn the id.
+        #[cfg(feature = "default-index")]
+        let embedding = crate::index::animist::ProviderSpec::from_config(config, None)
+            .ok()
+            .map(|spec| spec.model_id());
+        #[cfg(not(feature = "default-index"))]
+        let embedding: Option<String> = None;
         Self {
-            // Resolved from configuration alone: `status` and the catalog
-            // must never load a model or read credentials to learn the id.
-            #[cfg(feature = "default-index")]
-            expected_model_id: crate::index::animist::ProviderSpec::from_config(config, None)
-                .ok()
-                .map(|spec| spec.model_id()),
-            #[cfg(not(feature = "default-index"))]
-            expected_model_id: None,
-            index_db_name: Some(config.index_db_name().to_string()),
+            expected_model_id: if lexical {
+                Some(LEXICAL_ONLY_MODEL_ID.to_string())
+            } else {
+                embedding
+            },
             chunk_config: config.chunk_config(),
         }
+    }
+
+    /// The spec the current mode wants a segment built for, when the
+    /// configuration says.
+    fn wanted(&self) -> Option<Digest> {
+        self.expected_model_id.as_ref().map(|model| {
+            let (vectors, lexical) = specs(model, &self.chunk_config);
+            if model == LEXICAL_ONLY_MODEL_ID {
+                lexical.id()
+            } else {
+                vectors.id()
+            }
+        })
+    }
+
+    /// The lexical-only spec, which every mode can read.
+    fn lexical(&self) -> Digest {
+        specs("", &self.chunk_config).1.id()
     }
 }
 
@@ -53,14 +81,19 @@ impl CatalogOptions {
 pub struct Catalog {
     /// The state root the catalog describes.
     pub state_root: PathBuf,
-    /// One entry per project slot, sorted by slug.
+    /// One entry per project the store holds, sorted by slug.
     pub projects: Vec<ProjectEntry>,
+    /// Slots from before the store that still hold a local bundle and have no
+    /// manifest in the store: each is brought over the first time its project
+    /// is opened.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmigrated: Vec<String>,
 }
 
-/// One project slot under `<state>/projects/`.
+/// One project the store holds.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectEntry {
-    /// The slot directory name, e.g. `craft-1a2b3c4d`.
+    /// The project's slug in the store, e.g. `craft-1a2b3c4d`.
     pub slug: String,
     /// The path-hash suffix of the slug (`1a2b3c4d`), or empty when the slug
     /// does not end in one.
@@ -73,40 +106,63 @@ pub struct ProjectEntry {
     /// True iff a root was recorded and its directory is gone — the slot is
     /// a cleanup candidate.
     pub stale: bool,
-    /// The writable local (`default`) bundle, when one is present.
+    /// The writable local bundle, when one is present.
     pub local: Option<BundleInfo>,
-    /// The slot's read-only imported argosies, sorted by name.
+    /// The project's read-only imports, sorted by checkout name.
     pub imports: Vec<BundleInfo>,
-    /// The active global (read-only) argosies, shared by every project.
+    /// The global (read-only) bundles, shared by every project.
     pub globals: Vec<BundleInfo>,
     /// Content counts across the local bundle, imports, and globals.
     pub contents: NamespaceCounts,
-    /// The semantic index status for this slot.
+    /// The semantic index status for this project.
     pub index: IndexStatus,
-    /// Concept ids defined by more than one active bundle in this slot.
+    /// Concept ids defined by more than one active bundle in this project.
     pub duplicate_concepts: Vec<DuplicateConcept>,
+    /// Why the project's manifest could not be read; the rest is left empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A single argosy bundle appearing in the catalog.
 #[derive(Debug, Clone, Serialize)]
 pub struct BundleInfo {
-    /// The manifest name (the `argosy://` identity).
+    /// The manifest name (the `argosy://` identity); the checkout name when
+    /// the bundle does not open.
     pub name: String,
     /// The manifest description, when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The bundle's root directory.
-    pub root: PathBuf,
+    /// The pack file holding the bundle.
+    pub pack: PathBuf,
     /// True for the writable local bundle; false for a read-only import.
     pub writable: bool,
     /// The bundle's own content version.
     pub argosy_version: String,
     /// Per-namespace content counts for this bundle.
     pub contents: NamespaceCounts,
-    /// Present iff the checkout fails integrity verification and is excluded
-    /// from every session; still listed here, flagged, so the gap is visible.
+    /// Present iff the pack fails its digest check or will not open as an
+    /// argosy; it is excluded from every session but still listed, so the gap
+    /// is visible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
+    /// Which index segment the bundle has, against the current configuration.
+    pub index: Segment,
+}
+
+/// Which index segment a bundle has, against the current configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Segment {
+    /// The one the mode wants: vectors for the configured model, or the
+    /// lexical-only one when searching lexically.
+    Current,
+    /// Only the lexical-only segment: searchable by BM25, not by vectors.
+    LexicalOnly,
+    /// A segment built for another model or chunker: not served.
+    Other,
+    /// None.
+    #[default]
+    Missing,
 }
 
 /// Per-namespace concept counts; skills and styleguides count only
@@ -142,28 +198,25 @@ pub struct DuplicateConcept {
     pub argosies: Vec<String>,
 }
 
-/// Semantic-index status for a project slot.
+/// Semantic-index status for a project.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct IndexStatus {
-    /// Whether an index database exists for the slot.
+    /// Whether any of the project's bundles has an index segment.
     pub present: bool,
-    /// The index database path, when present.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub db: Option<PathBuf>,
-    /// The model identity recorded in the store, if readable.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
+    /// Bundles the project lists.
+    pub bundles: usize,
+    /// Bundles with the segment the current mode wants.
+    pub indexed: usize,
+    /// Bundles with only the lexical-only segment.
+    pub lexical_only: usize,
+    /// Bundles whose segments were built for another model or chunker.
+    pub other: usize,
     /// The model identity the current configuration expects, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_model_id: Option<String>,
-    /// The index database's last-modified time, as seconds since the Unix epoch.
+    /// When the newest segment was written, as seconds since the Unix epoch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_indexed_secs: Option<u64>,
-    /// What the next `index build` would change, when it could be computed
-    /// read-only (requires the `default-index` feature).
-    #[cfg(feature = "default-index")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub staleness: Option<crate::index::StalenessReport>,
 }
 
 impl IndexStatus {
@@ -172,58 +225,131 @@ impl IndexStatus {
         if !self.present {
             return "absent".to_string();
         }
-        #[cfg(feature = "default-index")]
-        if let Some(stale) = &self.staleness {
-            if stale.model_mismatch {
-                return "stale (model changed — `index build` rebuilds)".to_string();
-            }
-            let drift = stale.added + stale.changed + stale.removed;
-            if drift == 0 {
-                return format!("current ({} unchanged)", stale.unchanged);
-            }
+        if self.expected_model_id.is_none() {
             return format!(
-                "stale (+{} ~{} -{}; {} unchanged)",
-                stale.added, stale.changed, stale.removed, stale.unchanged
+                "present ({} of {} bundle(s) indexed)",
+                self.indexed, self.bundles
             );
         }
-        "present".to_string()
+        if self.indexed == self.bundles {
+            return format!("current ({} bundle(s))", self.bundles);
+        }
+        let missing = self.bundles - self.indexed - self.lexical_only - self.other;
+        let mut why = Vec::new();
+        for (count, what) in [
+            (self.lexical_only, "lexical-only"),
+            (self.other, "built for another model or chunker"),
+            (missing, "unindexed"),
+        ] {
+            if count > 0 {
+                why.push(format!("{count} {what}"));
+            }
+        }
+        format!(
+            "stale ({} of {} bundle(s) current: {}; `index build` brings them up)",
+            self.indexed,
+            self.bundles,
+            why.join(", ")
+        )
     }
 }
 
-/// A scanned bundle plus the concept ids it defines, for duplicate detection.
-struct ScannedBundle {
+/// A listed bundle plus the concept ids it defines, for duplicate detection.
+struct Scanned {
     info: BundleInfo,
     ids: Vec<ConceptId>,
 }
 
-impl ScannedBundle {
-    fn name(&self) -> &str {
-        &self.info.name
-    }
-}
-
-/// Scans `state_root` and returns the catalog; read-only, and a malformed
-/// bundle or index is skipped rather than failing the whole catalog.
+/// Builds the catalog of the store under `state_root`: every project its
+/// manifests list, with each bundle read from its pack. Read-only, and a
+/// damaged pack or unreadable manifest is reported in its entry rather than
+/// failing the whole catalog.
 pub fn build(state_root: &Path, options: &CatalogOptions) -> Result<Catalog> {
-    let globals = scan_bundles(&state_root.join("global"), None);
-
+    let store = Store::existing(state_root)?;
+    let global = store.manifest(&Scope::Global)?;
+    let mut newest: Option<SystemTime> = None;
+    let globals = scan(&store, "", &global.imports, options, &mut newest)?;
     let mut projects = Vec::new();
-    for slot in list_slots(state_root) {
-        projects.push(build_entry(&slot, &globals, options));
+    for dir in list_projects(&store)? {
+        projects.push(entry(state_root, &store, &dir, &globals, newest, options)?);
     }
     Ok(Catalog {
         state_root: state_root.to_path_buf(),
         projects,
+        unmigrated: unmigrated(state_root, &store),
     })
 }
 
-/// Builds one project entry from its slot directory.
-fn build_entry(slot: &Path, globals: &[ScannedBundle], options: &CatalogOptions) -> ProjectEntry {
-    let slug = slot
+/// The project directories in the store, sorted by slug: a directory is a
+/// project when it holds a manifest. A missing `projects/` is none.
+fn list_projects(store: &Store) -> Result<Vec<PathBuf>> {
+    let dir = store.root().join("projects");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.context(IoSnafu { path: dir.clone() })?;
+        if entry
+            .file_type()
+            .context(IoSnafu { path: dir.clone() })?
+            .is_dir()
+            && entry.path().join("MANIFEST").is_file()
+        {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Slots from before the store that still hold a local bundle and have no
+/// manifest in the store, by slug.
+fn unmigrated(state_root: &Path, store: &Store) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(state_root.join("projects")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(slug) = name.to_str() else {
+                return false;
+            };
+            entry
+                .path()
+                .join(pull::LOCAL_ARGOSY_NAME)
+                .join("argosy.md")
+                .is_file()
+                && !store
+                    .root()
+                    .join("projects")
+                    .join(slug)
+                    .join("MANIFEST")
+                    .is_file()
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// One project's entry, from its directory in the store. `newest` is the
+/// newest segment time among the globals, which this project also sees.
+fn entry(
+    state_root: &Path,
+    store: &Store,
+    dir: &Path,
+    globals: &[Scanned],
+    mut newest: Option<SystemTime>,
+    options: &CatalogOptions,
+) -> Result<ProjectEntry> {
+    let slug = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let root = pull::recorded_project_root(slot);
+    // The slot from before the store still records the project's root.
+    let root = pull::recorded_project_root(&state_root.join("projects").join(&slug));
     let root_exists = root.as_ref().map(|p| p.is_dir());
     let stale = root_exists == Some(false);
 
@@ -237,81 +363,239 @@ fn build_entry(slot: &Path, globals: &[ScannedBundle], options: &CatalogOptions)
             if slug.ends_with(&format!("-{expected}")) {
                 expected.to_string()
             } else {
-                Default::default()
+                String::new()
             }
         }
         None => split_slug(&slug).1.to_string(),
     };
 
-    let local_scanned = scan_local(slot);
-    let imports = scan_bundles(slot, Some(pull::LOCAL_ARGOSY_NAME));
-
-    // A bundle may be installed both as a slot import and globally: count
-    // it once (imports take precedence) and never report its own concepts
-    // as duplicates, but still list it under `globals`.
-    let seen_bundles: Vec<(String, String)> = local_scanned
-        .iter()
-        .chain(imports.iter())
-        .map(bundle_key)
-        .collect();
-    let active_globals: Vec<&ScannedBundle> = globals
-        .iter()
-        .filter(|g| !seen_bundles.contains(&bundle_key(g)))
-        .collect();
-
-    let mut contents = NamespaceCounts::default();
-    for bundle in local_scanned
-        .iter()
-        .chain(imports.iter())
-        .chain(active_globals.iter().copied())
-    {
-        contents.add(&bundle.info.contents);
-    }
-
-    let duplicate_concepts = duplicates(
-        local_scanned
-            .iter()
-            .chain(imports.iter())
-            .chain(active_globals.iter().copied()),
-    );
-
-    let index = index_status(slot, &local_scanned, &imports, globals, options);
-
-    ProjectEntry {
+    let mut out = ProjectEntry {
         slug,
         hash,
         root,
         root_exists,
         stale,
-        local: local_scanned.map(|s| s.info),
-        imports: imports.into_iter().map(|s| s.info).collect(),
-        globals: globals.iter().map(|s| s.info.clone()).collect(),
-        contents,
-        index,
-        duplicate_concepts,
+        local: None,
+        imports: Vec::new(),
+        globals: globals.iter().map(|global| global.info.clone()).collect(),
+        contents: NamespaceCounts::default(),
+        index: IndexStatus::default(),
+        duplicate_concepts: Vec::new(),
+        error: None,
+    };
+    let manifest = match store.manifest(&Scope::Project(out.slug.clone())) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            out.error = Some(format!("{error:#}"));
+            return Ok(out);
+        }
+    };
+    let local = manifest
+        .local
+        .map(|local| {
+            scan_one(
+                store,
+                &out.slug,
+                Origin::Local,
+                local.pack,
+                None,
+                options,
+                &mut newest,
+            )
+        })
+        .transpose()?;
+    let imports = manifest
+        .imports
+        .iter()
+        .map(|(name, import)| {
+            scan_one(
+                store,
+                &out.slug,
+                Origin::Project,
+                import.pack,
+                Some(name),
+                options,
+                &mut newest,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // A bundle may be installed both as a project import and globally: count
+    // it once (imports take precedence) and never report its own concepts
+    // as duplicates, but still list it under `globals`.
+    let local_keyed: Vec<(String, String)> = local
+        .iter()
+        .chain(imports.iter())
+        .map(|scanned| {
+            (
+                scanned.info.name.clone(),
+                scanned.info.argosy_version.clone(),
+            )
+        })
+        .collect();
+    let active_globals: Vec<&Scanned> = globals
+        .iter()
+        .filter(|global| {
+            let key = (global.info.name.clone(), global.info.argosy_version.clone());
+            !local_keyed.contains(&key)
+        })
+        .collect();
+
+    let listed: Vec<&Scanned> = local
+        .iter()
+        .chain(imports.iter())
+        .chain(active_globals.iter().copied())
+        .collect();
+    for scanned in &listed {
+        out.contents.add(&scanned.info.contents);
     }
+    out.duplicate_concepts = duplicates(listed.iter().copied());
+
+    let mut index = IndexStatus {
+        bundles: listed.len(),
+        expected_model_id: options.expected_model_id.clone(),
+        ..IndexStatus::default()
+    };
+    for scanned in &listed {
+        match scanned.info.index {
+            Segment::Current => index.indexed += 1,
+            Segment::LexicalOnly => index.lexical_only += 1,
+            Segment::Other => index.other += 1,
+            Segment::Missing => {}
+        }
+    }
+    index.present = index.indexed + index.lexical_only + index.other > 0;
+    index.last_indexed_secs = newest.map(|time| {
+        time.duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    });
+    out.index = index;
+    out.local = local.map(|scanned| scanned.info);
+    out.imports = imports.into_iter().map(|scanned| scanned.info).collect();
+    Ok(out)
 }
 
-/// The bundle-identity key: manifest name plus content version.
-fn bundle_key(b: &ScannedBundle) -> (String, String) {
-    (b.info.name.clone(), b.info.argosy_version.clone())
+/// Where a scope keeps the pack `pack`, for a bundle that cannot be opened
+/// and named another way.
+fn pack_path(store: &Store, slug: &str, origin: Origin, pack: Digest) -> PathBuf {
+    store
+        .area(slug, origin)
+        .map(|area| area.join("packs"))
+        .unwrap_or_default()
+        .join(format!("{pack}.pack"))
+}
+
+/// The global bundles, from the global manifest's imports.
+fn scan(
+    store: &Store,
+    slug: &str,
+    imports: &std::collections::BTreeMap<String, crate::store::Import>,
+    options: &CatalogOptions,
+    newest: &mut Option<SystemTime>,
+) -> Result<Vec<Scanned>> {
+    imports
+        .iter()
+        .map(|(name, import)| {
+            scan_one(
+                store,
+                slug,
+                Origin::Global,
+                import.pack,
+                Some(name),
+                options,
+                newest,
+            )
+        })
+        .collect()
+}
+
+/// One bundle as its manifest lists it: read from its pack, verified, and
+/// matched against the segments on disk. A pack that fails either way is
+/// still listed, with why.
+fn scan_one(
+    store: &Store,
+    slug: &str,
+    origin: Origin,
+    pack: Digest,
+    checkout: Option<&str>,
+    options: &CatalogOptions,
+    newest: &mut Option<SystemTime>,
+) -> Result<Scanned> {
+    let mut info = BundleInfo {
+        name: checkout.unwrap_or(pull::LOCAL_ARGOSY_NAME).to_string(),
+        description: None,
+        pack: store
+            .open_pack(slug, origin, pack)
+            .map(|opened| opened.path().to_path_buf())
+            .unwrap_or_else(|_| pack_path(store, slug, origin, pack)),
+        writable: origin == Origin::Local,
+        argosy_version: String::new(),
+        contents: NamespaceCounts::default(),
+        integrity: None,
+        index: Segment::Missing,
+    };
+    let mut ids = Vec::new();
+    match store
+        .open_pack(slug, origin, pack)
+        .and_then(|pack| pack.verify().map(|()| pack))
+    {
+        Ok(pack) => match Argosy::from_pack(pack) {
+            Ok(argosy) => {
+                let manifest = argosy.manifest();
+                info.name = manifest.name().to_string();
+                info.description = manifest.description().map(str::to_string);
+                info.argosy_version = manifest.argosy_version().to_string();
+                info.contents = counts(&argosy);
+                for namespace in argosy.namespaces_present() {
+                    if let Ok(concepts) = argosy.concepts(&namespace) {
+                        ids.extend(concepts.into_iter().map(|(id, _)| id));
+                    }
+                }
+            }
+            // Listed under its checkout name, with why it is not served.
+            Err(error) => {
+                info.integrity = Some(format!("it does not open as an argosy: {error:#}"))
+            }
+        },
+        Err(error) => info.integrity = Some(error.to_string()),
+    }
+    let segments = store.segments(slug, origin, pack)?;
+    for segment in &segments {
+        *newest = (*newest).max(Some(segment.modified));
+    }
+    info.index = match options.wanted() {
+        // Judged by nothing: a segment is a segment.
+        None if !segments.is_empty() => Segment::Current,
+        None => Segment::Missing,
+        Some(wanted) if segments.iter().any(|segment| segment.spec == wanted) => Segment::Current,
+        Some(_)
+            if segments
+                .iter()
+                .any(|segment| segment.spec == options.lexical()) =>
+        {
+            Segment::LexicalOnly
+        }
+        Some(_) if segments.is_empty() => Segment::Missing,
+        Some(_) => Segment::Other,
+    };
+    Ok(Scanned { info, ids })
 }
 
 /// Concept ids shared by more than one bundle, sorted by id; bundles are
-/// identified by root directory, not manifest name, since distinct checkouts
-/// can share a manifest name.
-fn duplicates<'a>(bundles: impl Iterator<Item = &'a ScannedBundle>) -> Vec<DuplicateConcept> {
+/// told apart by their pack, since distinct checkouts can share a manifest
+/// name.
+fn duplicates<'a>(bundles: impl Iterator<Item = &'a Scanned>) -> Vec<DuplicateConcept> {
     let mut seen: Vec<(ConceptId, Vec<(PathBuf, String)>)> = Vec::new();
-    for bundle in bundles {
-        for id in &bundle.ids {
-            let name = bundle.name().to_string();
+    for scanned in bundles {
+        for id in &scanned.ids {
+            let name = scanned.info.name.clone();
             match seen.iter_mut().find(|(seen_id, _)| seen_id == id) {
                 Some((_, entries)) => {
-                    if !entries.iter().any(|(root, _)| root == &bundle.info.root) {
-                        entries.push((bundle.info.root.clone(), name));
+                    if !entries.iter().any(|(pack, _)| *pack == scanned.info.pack) {
+                        entries.push((scanned.info.pack.clone(), name));
                     }
                 }
-                None => seen.push((id.clone(), vec![(bundle.info.root.clone(), name)])),
+                None => seen.push((id.clone(), vec![(scanned.info.pack.clone(), name)])),
             }
         }
     }
@@ -323,159 +607,6 @@ fn duplicates<'a>(bundles: impl Iterator<Item = &'a ScannedBundle>) -> Vec<Dupli
             argosies: entries.into_iter().map(|(_, name)| name).collect(),
         })
         .collect()
-}
-
-/// Computes the index status for a slot; read-only, with staleness available
-/// only under the `default-index` feature.
-fn index_status(
-    slot: &Path,
-    local: &Option<ScannedBundle>,
-    imports: &[ScannedBundle],
-    globals: &[ScannedBundle],
-    options: &CatalogOptions,
-) -> IndexStatus {
-    let db = slot.join(
-        options
-            .index_db_name
-            .as_deref()
-            .unwrap_or(pull::INDEX_DB_NAME),
-    );
-    let present = db.is_file();
-    let status = IndexStatus {
-        present,
-        db: present.then(|| db.clone()),
-        expected_model_id: options.expected_model_id.clone(),
-        last_indexed_secs: fs::metadata(&db)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs()),
-        ..IndexStatus::default()
-    };
-    if !present {
-        return status;
-    }
-
-    #[cfg(feature = "default-index")]
-    {
-        use crate::context::ProjectContext;
-        use crate::index::sqlite::SqliteVecStore;
-        use crate::index::{VectorStore, staleness_report};
-
-        let mut status = status;
-        if let Ok(store) = SqliteVecStore::open_read_only(&db) {
-            status.model_id = store.model_id().map(str::to_string);
-            // Staleness needs the active bundle set; skip when the local
-            // bundle is missing (still reported, just without a diff).
-            let import_paths: Vec<PathBuf> = imports
-                .iter()
-                .chain(globals.iter())
-                .map(|b| b.info.root.clone())
-                .collect();
-            if let Some(local) = local
-                && let Ok(context) = ProjectContext::open(local.info.root.clone(), import_paths)
-            {
-                let expected = options
-                    .expected_model_id
-                    .clone()
-                    .unwrap_or_else(|| store.model_id().unwrap_or_default().to_string());
-                status.staleness =
-                    staleness_report(&context, &store, &expected, options.chunk_config).ok();
-            }
-        }
-        status
-    }
-    #[cfg(not(feature = "default-index"))]
-    {
-        let _ = (local, imports, globals);
-        status
-    }
-}
-
-/// The slot directories under `<state>/projects/`, sorted by name; a
-/// missing or unreadable `projects/` means "no projects", not an error.
-fn list_slots(state_root: &Path) -> Vec<PathBuf> {
-    let dir = state_root.join("projects");
-    let Ok(mut entries) = fs::read_dir(&dir).map(|rd| rd.flatten().collect::<Vec<_>>()) else {
-        return Vec::new();
-    };
-    entries.sort_by_key(fs::DirEntry::file_name);
-    entries
-        .into_iter()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect()
-}
-
-/// The bundle checkouts directly under `dir` (holding an `argosy.md`),
-/// sorted by name; `exclude` skips one checkout name. Missing or unreadable
-/// `dir` means "no bundles"; unopenable checkouts are skipped.
-fn scan_bundles(dir: &Path, exclude: Option<&str>) -> Vec<ScannedBundle> {
-    let Ok(mut entries) = fs::read_dir(dir).map(|rd| rd.flatten().collect::<Vec<_>>()) else {
-        return Vec::new();
-    };
-    entries.sort_by_key(fs::DirEntry::file_name);
-    let mut out = Vec::new();
-    for entry in entries {
-        let name = entry.file_name();
-        if exclude.is_some_and(|exclude| name == exclude) {
-            continue;
-        }
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.join("argosy.md").is_file() {
-            continue;
-        }
-        if let Ok(argosy) = Argosy::open(&path) {
-            let mut scanned = scan_one(&argosy, &path);
-            // An import that fails integrity verification is excluded
-            // from every session — flag it here too, so the catalog never
-            // presents as healthy what `argosy://_argosys` reports
-            // excluded.
-            if let Err(reason) = pull::verify_import_integrity(&path) {
-                scanned.info.integrity = Some(reason);
-            }
-            out.push(scanned);
-        }
-    }
-    out
-}
-
-/// Scans the local `default` bundle of `slot` as the writable local argosy.
-/// `None` when the slot has no openable local bundle.
-fn scan_local(slot: &Path) -> Option<ScannedBundle> {
-    let path = slot.join(pull::LOCAL_ARGOSY_NAME);
-    if !path.join("argosy.md").is_file() {
-        return None;
-    }
-    let argosy = Argosy::open(&path).ok()?;
-    let mut scanned = scan_one(&argosy, &path);
-    scanned.info.writable = true;
-    Some(scanned)
-}
-
-/// Summarizes one opened bundle, scanned from `root`, and collects its concept ids.
-fn scan_one(argosy: &Argosy, root: &Path) -> ScannedBundle {
-    let mut ids = Vec::new();
-    for namespace in argosy.namespaces_present() {
-        if let Ok(concepts) = argosy.concepts(&namespace) {
-            ids.extend(concepts.into_iter().map(|(id, _)| id));
-        }
-    }
-    ScannedBundle {
-        info: BundleInfo {
-            name: argosy.manifest().name().to_string(),
-            description: argosy.manifest().description().map(str::to_string),
-            root: root.to_path_buf(),
-            writable: false,
-            argosy_version: argosy.manifest().argosy_version().to_string(),
-            contents: counts(argosy),
-            integrity: None,
-        },
-        ids,
-    }
 }
 
 /// Per-namespace counts for one bundle; a listing failure counts as zero.
@@ -494,7 +625,7 @@ fn counts(argosy: &Argosy) -> NamespaceCounts {
     }
 }
 
-/// Splits a slot slug into name and hash parts: the hash is the final
+/// Splits a slug into name and hash parts: the hash is the final
 /// `-`-delimited component when it is exactly eight hex digits, else empty.
 fn split_slug(slug: &str) -> (&str, &str) {
     match slug.rsplit_once('-') {
@@ -503,33 +634,6 @@ fn split_slug(slug: &str) -> (&str, &str) {
         }
         _ => (slug, ""),
     }
-}
-
-/// The part of `path` after the `home` prefix, or `None` outside it;
-/// compared case-insensitively on Windows, exactly elsewhere.
-fn strip_home_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut path_components = path.components();
-        let mut home_components = home.components();
-        loop {
-            match (path_components.next(), home_components.next()) {
-                (Some(p), Some(h)) => {
-                    let same = p
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&h.as_os_str().to_string_lossy());
-                    if !same {
-                        return None;
-                    }
-                }
-                (None, Some(_)) => return None,
-                _ => return Some(path_components.as_path().to_path_buf()),
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    path.strip_prefix(home).ok().map(Path::to_path_buf)
 }
 
 /// Rewrites every home-prefixed path in the catalog to `~/…`, so a shared or
@@ -561,16 +665,42 @@ pub fn redact_home(catalog: &mut Catalog, home: &Path) {
         if let Some(root) = &mut project.root {
             redact(root);
         }
-        if let Some(local) = &mut project.local {
-            redact(&mut local.root);
-        }
-        for bundle in project.imports.iter_mut().chain(project.globals.iter_mut()) {
-            redact(&mut bundle.root);
-        }
-        if let Some(db) = &mut project.index.db {
-            redact(db);
+        for bundle in project
+            .local
+            .iter_mut()
+            .chain(project.imports.iter_mut())
+            .chain(project.globals.iter_mut())
+        {
+            redact(&mut bundle.pack);
         }
     }
+}
+
+/// The part of `path` after the `home` prefix, or `None` outside it;
+/// compared case-insensitively on Windows, exactly elsewhere.
+fn strip_home_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut path_components = path.components();
+        let mut home_components = home.components();
+        loop {
+            match (path_components.next(), home_components.next()) {
+                (Some(p), Some(h)) => {
+                    let same = p
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&h.as_os_str().to_string_lossy());
+                    if !same {
+                        return None;
+                    }
+                }
+                (None, Some(_)) => return None,
+                _ => return Some(path_components.as_path().to_path_buf()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    path.strip_prefix(home).ok().map(Path::to_path_buf)
 }
 
 /// Writes [`render_markdown`] to `<state_root>/README.md`, returning the
@@ -594,7 +724,7 @@ pub fn render_markdown(catalog: &Catalog) -> String {
         catalog.state_root.display()
     ));
     out.push_str(&format!("- Projects: {}\n", catalog.projects.len()));
-    if catalog.projects.is_empty() {
+    if catalog.projects.is_empty() && catalog.unmigrated.is_empty() {
         out.push_str("\nNo projects registered under this state root.\n");
         return out;
     }
@@ -602,6 +732,12 @@ pub fn render_markdown(catalog: &Catalog) -> String {
     for project in &catalog.projects {
         out.push('\n');
         out.push_str(&format!("## {}\n\n", project.slug));
+        if let Some(error) = &project.error {
+            out.push_str(&format!(
+                "- ERROR — the project's manifest could not be read: {error}\n"
+            ));
+            continue;
+        }
         out.push_str(&format!(
             "- Project root: {}\n",
             match &project.root {
@@ -644,14 +780,8 @@ pub fn render_markdown(catalog: &Catalog) -> String {
         ));
 
         out.push_str(&format!("- Index: {}\n", project.index.label()));
-        if let Some(model) = &project.index.model_id {
+        if let Some(model) = &project.index.expected_model_id {
             out.push_str(&format!("  - model: {model}\n"));
-        }
-        if let (Some(actual), Some(expected)) =
-            (&project.index.model_id, &project.index.expected_model_id)
-            && actual != expected
-        {
-            out.push_str(&format!("  - expected model: {expected}\n"));
         }
         if let Some(secs) = project.index.last_indexed_secs {
             out.push_str(&format!("  - last indexed (epoch seconds): {secs}\n"));
@@ -674,6 +804,16 @@ pub fn render_markdown(catalog: &Catalog) -> String {
             );
         }
     }
+    if !catalog.unmigrated.is_empty() {
+        out.push_str("\n## Not migrated yet\n\n");
+        out.push_str(
+            "Slots from before the store that still hold a local bundle. Each is brought over \
+             the first time its project is opened (`argosy index status` in it, for example):\n",
+        );
+        for slug in &catalog.unmigrated {
+            out.push_str(&format!("- {slug}\n"));
+        }
+    }
     out
 }
 
@@ -691,9 +831,20 @@ fn render_bundle_list(out: &mut String, label: &str, bundles: &[BundleInfo]) {
             "read-only"
         };
         let counts = &bundle.contents;
+        let index = match bundle.index {
+            Segment::Current => ", indexed",
+            Segment::LexicalOnly => ", lexical-only index",
+            Segment::Other => ", index built for another model or chunker",
+            Segment::Missing => "",
+        };
         out.push_str(&format!(
-            "  - {} ({role}; {} document(s), {} memor(ies), {} skill(s), {} styleguide(s))\n",
-            bundle.name, counts.documents, counts.memories, counts.skills, counts.styleguides
+            "  - {} ({role}{}; {} document(s), {} memor(ies), {} skill(s), {} styleguide(s))\n",
+            bundle.name,
+            index,
+            counts.documents,
+            counts.memories,
+            counts.skills,
+            counts.styleguides
         ));
         if let Some(reason) = &bundle.integrity {
             out.push_str(&format!(
@@ -707,13 +858,24 @@ fn render_bundle_list(out: &mut String, label: &str, bundles: &[BundleInfo]) {
 mod tests {
     use super::*;
     use crate::Namespace;
+    use crate::index::EmbeddingProvider as _;
+    use crate::index::tests::MockEmbedder;
     use crate::local::LocalArgosy;
+    use crate::package::pack_files;
+    use crate::store::{Edit, EngineSettings, Expect, Integrity, Pin, ProjectEngine};
     use tempfile::TempDir;
 
-    /// Writes a bundle with the given manifest name and counts.
-    fn bundle(root: &Path, name: &str, documents: usize, skills: usize) -> LocalArgosy {
-        fs::create_dir_all(root).unwrap();
-        let argosy = LocalArgosy::init(root, Some(name), Some("test bundle")).unwrap();
+    /// A bundle authored in a directory: the given manifest name, so many
+    /// documents and skills.
+    struct Authored {
+        local: LocalArgosy,
+        /// The directory, kept alive for as long as the bundle is read.
+        _dir: TempDir,
+    }
+
+    fn bundle(name: &str, documents: usize, skills: usize) -> Authored {
+        let dir = tempfile::tempdir().unwrap();
+        let argosy = LocalArgosy::init(dir.path(), Some(name), Some("test bundle")).unwrap();
         for i in 0..documents {
             let concept: crate::Concept =
                 format!("---\ntype: Reference\ndescription: doc {i}\n---\n# Doc {i}\n")
@@ -740,30 +902,104 @@ mod tests {
                 )
                 .unwrap();
         }
-        argosy
+        Authored {
+            local: argosy,
+            _dir: dir,
+        }
+    }
+
+    fn pin() -> Pin {
+        Pin {
+            url: "https://example.com/shared".to_string(),
+            reference: "main".to_string(),
+            commit: format!("{:0>40}", "c0ffee"),
+            integrity: Integrity::NoSidecar,
+        }
+    }
+
+    /// A state root and its store.
+    struct State {
+        _scratch: TempDir,
+        state: PathBuf,
+        store: Store,
+    }
+
+    fn state() -> State {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("argosy");
+        let store = Store::at(&state).unwrap();
+        State {
+            _scratch: scratch,
+            state,
+            store,
+        }
+    }
+
+    impl State {
+        /// Records `root` as a project's root and returns its slug.
+        fn record(&self, root: &Path) -> String {
+            pull::record_project_root_at(&self.state, root).unwrap();
+            pull::project_slug(root)
+        }
+
+        /// Makes `bundle` the local bundle of the project `slug`.
+        fn local(&self, slug: &str, bundle: &Authored) {
+            let edits: Vec<Edit> = pack_files(bundle.local.root())
+                .unwrap()
+                .into_iter()
+                .map(|file| Edit::Put {
+                    file,
+                    expect: Expect::Any,
+                })
+                .collect();
+            self.store.commit_local_edits(slug, edits).unwrap();
+        }
+
+        fn import(&self, slug: &str, name: &str, bundle: &Authored) {
+            self.store
+                .install_project(slug, name, pin(), pack_files(bundle.local.root()).unwrap())
+                .unwrap();
+        }
+
+        fn global(&self, name: &str, bundle: &Authored) {
+            self.store
+                .install_global(name, pin(), pack_files(bundle.local.root()).unwrap())
+                .unwrap();
+        }
     }
 
     fn options() -> CatalogOptions {
         CatalogOptions::default()
     }
 
+    fn project_dir(name: &str) -> (TempDir, PathBuf) {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join(name);
+        fs::create_dir_all(&root).unwrap();
+        (scratch, root)
+    }
+
     #[test]
     fn build_reports_local_imports_globals_and_counts() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("myproj");
-        fs::create_dir_all(&project_root).unwrap();
+        let state = state();
+        let (_scratch, root) = project_dir("myproj");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("myproj", 2, 1));
+        state.import(&slug, "shared", &bundle("shared-knowledge", 1, 0));
+        state.global("stylish", &bundle("stylish", 0, 0));
 
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "myproj", 2, 1);
-        bundle(&slot.join("shared"), "shared-knowledge", 1, 0);
-        bundle(&state.join("global/stylish"), "stylish", 0, 0);
-
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
+        assert!(catalog.unmigrated.is_empty());
         assert_eq!(catalog.projects.len(), 1);
         let entry = &catalog.projects[0];
-        assert_eq!(entry.local.as_ref().unwrap().name, "myproj");
-        assert!(entry.local.as_ref().unwrap().writable);
+        let local = entry.local.as_ref().unwrap();
+        assert_eq!(local.name, "myproj");
+        assert!(local.writable);
+        assert!(
+            local.pack.is_file(),
+            "names the pack: {}",
+            local.pack.display()
+        );
         assert_eq!(entry.imports.len(), 1);
         assert_eq!(entry.imports[0].name, "shared-knowledge");
         assert!(!entry.imports[0].writable);
@@ -776,34 +1012,46 @@ mod tests {
         assert_eq!(entry.root_exists, Some(true));
         assert!(!entry.stale);
         assert_eq!(entry.hash.len(), 8);
+        assert!(
+            state
+                .state
+                .join("store/projects")
+                .join(&slug)
+                .join("MANIFEST")
+                .is_file()
+        );
     }
 
     #[test]
     fn a_tampered_import_is_listed_but_flagged_as_not_served() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("myproj");
-        fs::create_dir_all(&project_root).unwrap();
+        let state = state();
+        let (_scratch, root) = project_dir("myproj");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("myproj", 1, 0));
+        state.import(&slug, "shared", &bundle("shared-knowledge", 1, 0));
+        // A flipped bit in the stored pack.
+        let pack = state
+            .store
+            .manifest(&Scope::Project(slug.clone()))
+            .unwrap()
+            .imports["shared"]
+            .pack;
+        let path = state
+            .store
+            .open_pack(&slug, Origin::Project, pack)
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
 
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "myproj", 1, 0);
-
-        let source = TempDir::new().unwrap();
-        let shared = bundle(source.path(), "shared-knowledge", 1, 0);
-        let import = slot.join("shared");
-        crate::package::package(&shared, &import, &crate::package::PackageOptions::default())
-            .unwrap();
-        let stamp = pull::import_integrity_stamp(&import);
-        let sidecar_bytes = fs::read(import.join(crate::package::INTEGRITY_FILENAME)).unwrap();
-        fs::write(&stamp, crate::hash::sha256_hex(&sidecar_bytes)).unwrap();
-        // Tamper with content the sidecar covered.
-        fs::write(import.join("document/doc-0.md"), "Injected.\n").unwrap();
-
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let entry = &catalog.projects[0];
         assert_eq!(entry.imports.len(), 1, "still listed, never hidden");
         let reason = entry.imports[0].integrity.as_ref().unwrap();
-        assert!(reason.contains("integrity"), "got {reason}");
+        assert!(reason.contains("damaged"), "got {reason}");
         let rendered = render_markdown(&catalog);
         assert!(
             rendered.contains("INTEGRITY FAILED") && rendered.contains("not served"),
@@ -812,50 +1060,79 @@ mod tests {
     }
 
     #[test]
-    fn stale_slot_is_flagged_when_project_directory_is_gone() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let gone = scratch.path().join("gone-project");
-        fs::create_dir_all(&gone).unwrap();
-        let slot = pull::record_project_root_at(&state, &gone).unwrap();
-        bundle(&slot.join("default"), "gone-project", 1, 0);
-        fs::remove_dir_all(&gone).unwrap();
+    fn a_broken_local_bundle_is_listed_with_why() {
+        let state = state();
+        let (_scratch, root) = project_dir("brokenproj");
+        let slug = state.record(&root);
+        state
+            .store
+            .commit_local_edits(
+                &slug,
+                vec![Edit::Put {
+                    file: crate::store::PackFile {
+                        path: "argosy.md".to_string(),
+                        bytes: b"not a mapping: [".to_vec(),
+                        executable: false,
+                    },
+                    expect: Expect::Absent,
+                }],
+            )
+            .unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
+        let local = catalog.projects[0].local.as_ref().expect("listed");
+        assert!(local.writable);
+        assert!(
+            local
+                .integrity
+                .as_deref()
+                .is_some_and(|reason| reason.contains("does not open")),
+            "{local:?}"
+        );
+    }
 
-        let catalog = build(&state, &options()).unwrap();
+    #[test]
+    fn stale_slot_is_flagged_when_project_directory_is_gone() {
+        let state = state();
+        let (scratch, root) = project_dir("gone-project");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("gone-project", 1, 0));
+        drop(scratch);
+
+        let catalog = build(&state.state, &options()).unwrap();
         let entry = &catalog.projects[0];
         assert_eq!(entry.root_exists, Some(false));
         assert!(entry.stale);
     }
 
     #[test]
-    fn slot_without_recorded_root_reports_unknown() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let slot = state.join("projects/legacy-1234abcd");
-        bundle(&slot.join("default"), "legacy", 0, 0);
+    fn a_project_without_a_recorded_root_reports_unknown_and_guesses_its_hash() {
+        let state = state();
+        // A store project nobody recorded a root for: its slug's shape is the
+        // best guess at its hash.
+        state.local("legacy-1234abcd", &bundle("legacy", 0, 0));
 
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let entry = &catalog.projects[0];
         assert!(entry.root.is_none());
         assert_eq!(entry.root_exists, None);
         assert!(!entry.stale);
+        assert_eq!(entry.hash, "1234abcd");
     }
 
     #[test]
     fn duplicate_concept_ids_across_bundles_are_reported() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("dupes");
-        fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        let local = bundle(&slot.join("default"), "dupes", 0, 0);
-        let shared = bundle(&slot.join("shared"), "shared", 0, 0);
+        let state = state();
+        let (_scratch, root) = project_dir("dupes");
+        let slug = state.record(&root);
+        let mut local = bundle("dupes", 0, 0);
+        let mut shared = bundle("shared", 0, 0);
         let concept: crate::Concept =
             "---\ntype: Reference\ndescription: shared rule\n---\n# Shared\n"
                 .parse()
                 .unwrap();
-        for argosy in [&local, &shared] {
-            argosy
+        for authored in [&mut local, &mut shared] {
+            authored
+                .local
                 .write_concept(
                     Namespace::Document,
                     &"document/shared".parse().unwrap(),
@@ -863,8 +1140,10 @@ mod tests {
                 )
                 .unwrap();
         }
+        state.local(&slug, &local);
+        state.import(&slug, "shared", &shared);
 
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let dupes = &catalog.projects[0].duplicate_concepts;
         assert_eq!(dupes.len(), 1);
         assert_eq!(dupes[0].id, "document/shared");
@@ -875,18 +1154,17 @@ mod tests {
     fn duplicate_ids_are_keyed_by_checkout_not_manifest_name() {
         // Two distinct checkouts can share a manifest name; a duplicate they
         // both define must not be silently dropped by name-based dedupe.
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("namedupe");
-        fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        let a = bundle(&slot.join("shared-a"), "shared", 0, 0);
-        let b = bundle(&slot.join("shared-b"), "shared", 0, 0);
+        let state = state();
+        let (_scratch, root) = project_dir("namedupe");
+        let slug = state.record(&root);
+        let mut a = bundle("shared", 1, 0);
+        let mut b = bundle("shared", 0, 0);
         let concept: crate::Concept = "---\ntype: Reference\ndescription: x\n---\n# X\n"
             .parse()
             .unwrap();
-        for argosy in [&a, &b] {
-            argosy
+        for authored in [&mut a, &mut b] {
+            authored
+                .local
                 .write_concept(
                     Namespace::Document,
                     &"document/x".parse().unwrap(),
@@ -894,8 +1172,11 @@ mod tests {
                 )
                 .unwrap();
         }
+        state.local(&slug, &bundle("namedupe", 0, 0));
+        state.import(&slug, "shared-a", &a);
+        state.import(&slug, "shared-b", &b);
 
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let dupes = &catalog.projects[0].duplicate_concepts;
         assert_eq!(dupes.len(), 1, "{dupes:?}");
         assert_eq!(dupes[0].id, "document/x");
@@ -904,16 +1185,14 @@ mod tests {
 
     #[test]
     fn a_bundle_installed_as_both_import_and_global_is_counted_once() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("pinproj");
-        fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "pinproj", 0, 0);
-        bundle(&slot.join("shared"), "shared", 2, 0);
-        bundle(&state.join("global/team"), "shared", 2, 0);
+        let state = state();
+        let (_scratch, root) = project_dir("pinproj");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("pinproj", 0, 0));
+        state.import(&slug, "shared", &bundle("shared", 2, 0));
+        state.global("team", &bundle("shared", 2, 0));
 
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let entry = &catalog.projects[0];
         assert_eq!(entry.imports.len(), 1);
         assert_eq!(entry.globals.len(), 1);
@@ -927,80 +1206,185 @@ mod tests {
 
     #[test]
     fn hash_is_checked_against_the_recorded_root_not_the_slug_text() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("deadbeef-cafe1234");
-        fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "deadbeef-cafe1234", 0, 0);
+        let state = state();
+        let (_scratch, root) = project_dir("deadbeef-cafe1234");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("deadbeef-cafe1234", 0, 0));
 
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
         let entry = &catalog.projects[0];
         assert_ne!(entry.hash, "cafe1234");
         assert_eq!(entry.hash.len(), 8);
 
-        let other = scratch.path().join("real-project");
+        // Two more store projects, with root records written by hand.
+        let other = state.state.parent().unwrap().join("real-project");
         fs::create_dir_all(&other).unwrap();
-        let slug = pull::project_slug(&other);
-        let manual = state.join("projects").join(&slug);
-        fs::create_dir_all(&manual).unwrap();
-        // The sidecar must carry the canonical spelling record_project_root_at would write.
+        let other_slug = pull::project_slug(&other);
         let canonical_other = other.canonicalize().unwrap();
-        fs::write(
-            manual.join(pull::SLOT_ROOT_FILE),
-            canonical_other.to_string_lossy().as_bytes(),
-        )
-        .unwrap();
+        for slug in [other_slug.clone(), "hexy-deadbeef".to_string()] {
+            let store_dir = state.state.join("store/projects").join(&slug);
+            fs::create_dir_all(&store_dir).unwrap();
+            let manual = state.state.join("projects").join(&slug);
+            fs::create_dir_all(&manual).unwrap();
+            // The sidecar must carry the canonical spelling record_project_root_at would write.
+            fs::write(
+                manual.join(pull::SLOT_ROOT_FILE),
+                canonical_other.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let imported = bundle("shared", 0, 0);
+            state
+                .store
+                .install_project(
+                    &slug,
+                    "shared",
+                    pin(),
+                    pack_files(imported.local.root()).unwrap(),
+                )
+                .unwrap();
+        }
         let expected =
             &crate::hash::sha256_hex(canonical_other.as_os_str().as_encoded_bytes())[..8];
-        let catalog = build(&state, &options()).unwrap();
-        let entry = &catalog.projects[1];
-        assert_eq!(entry.slug, slug);
-        assert_eq!(entry.hash, expected);
+        let catalog = build(&state.state, &options()).unwrap();
+        // Sorted: `deadbeef-…`, `hexy-deadbeef`, `real-project-…`.
+        assert_eq!(
+            catalog.projects.len(),
+            3,
+            "{:?}",
+            catalog
+                .projects
+                .iter()
+                .map(|p| p.slug.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(catalog.projects[1].slug, "hexy-deadbeef");
+        assert_eq!(catalog.projects[1].hash, "");
+        assert_eq!(catalog.projects[2].slug, other_slug);
+        assert_eq!(catalog.projects[2].hash, expected);
+    }
 
-        // A slug that does not end in the recorded root's hash reports no
-        // hash at all rather than a guess.
-        let mismatch = state.join("projects/hexy-deadbeef");
-        fs::create_dir_all(&mismatch).unwrap();
+    #[test]
+    fn an_unreadable_manifest_is_reported_in_its_entry() {
+        let state = state();
+        let (_scratch, root) = project_dir("broken");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("broken", 0, 0));
         fs::write(
-            mismatch.join(pull::SLOT_ROOT_FILE),
-            canonical_other.to_string_lossy().as_bytes(),
+            state
+                .state
+                .join("store/projects")
+                .join(&slug)
+                .join("MANIFEST"),
+            "argosy-manifest 2\ngarbage\n",
         )
         .unwrap();
-        let catalog = build(&state, &options()).unwrap();
-        // Sorted: `deadbeef-…`, `hexy-deadbeef`, `real-project-…`.
-        let entry = &catalog.projects[1];
-        assert_eq!(entry.slug, "hexy-deadbeef");
-        assert_eq!(entry.hash, "");
-        let entry = &catalog.projects[2];
-        assert_eq!(entry.hash, expected);
-    }
-
-    #[test]
-    fn sidecar_less_slots_fall_back_to_the_textual_hash_heuristic() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let slot = state.join("projects/legacy-1234abcd");
-        bundle(&slot.join("default"), "legacy", 0, 0);
-
-        let catalog = build(&state, &options()).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
+        assert_eq!(catalog.projects.len(), 1);
         let entry = &catalog.projects[0];
-        assert_eq!(entry.hash, "1234abcd");
-    }
-
-    #[test]
-    fn broken_local_bundle_is_reported_as_missing() {
-        let scratch = TempDir::new().unwrap();
-        let state = scratch.path().join("argosy");
-        let project_root = scratch.path().join("brokenproj");
-        fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        fs::create_dir_all(slot.join("default")).unwrap();
-        fs::write(slot.join("default/argosy.md"), "not a mapping: [").unwrap();
-
-        let catalog = build(&state, &options()).unwrap();
-        let entry = &catalog.projects[0];
+        assert!(entry.error.is_some(), "{entry:?}");
         assert!(entry.local.is_none());
+        assert!(render_markdown(&catalog).contains("ERROR"));
+    }
+
+    #[test]
+    fn a_slot_from_before_the_store_is_listed_as_not_migrated() {
+        let state = state();
+        let (_scratch, root) = project_dir("old");
+        let old = state.record(&root);
+        let default = state.state.join("projects").join(&old).join("default");
+        fs::create_dir_all(&default).unwrap();
+        fs::write(
+            default.join("argosy.md"),
+            "---\ntype: Argosy Manifest\nname: old\nargosy_version: \"0.1.0\"\n---\n# old\n",
+        )
+        .unwrap();
+        let (_scratch, root) = project_dir("new");
+        let fresh = state.record(&root);
+        state.local(&fresh, &bundle("new", 0, 0));
+
+        let catalog = build(&state.state, &options()).unwrap();
+        assert_eq!(catalog.projects.len(), 1);
+        assert_eq!(catalog.projects[0].slug, fresh);
+        assert_eq!(catalog.unmigrated, [old.as_str()]);
+        let markdown = render_markdown(&catalog);
+        assert!(
+            markdown.contains("## Not migrated yet") && markdown.contains(&format!("- {old}")),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn the_index_is_judged_by_segment_file_names() {
+        let state = state();
+        let (_scratch, root) = project_dir("myproj");
+        let slug = state.record(&root);
+        state.local(&slug, &bundle("myproj", 1, 0));
+        state.import(&slug, "shared", &bundle("shared", 1, 0));
+
+        // Nothing judged: absent until a segment exists, then "present".
+        let catalog = build(&state.state, &options()).unwrap();
+        assert!(!catalog.projects[0].index.present);
+        assert_eq!(catalog.projects[0].index.bundles, 2);
+        let mut engine = ProjectEngine::open(
+            &state.store,
+            &slug,
+            MockEmbedder::new(),
+            EngineSettings::default(),
+        )
+        .unwrap();
+        engine.ensure_indexed(|_| {}).unwrap();
+        let catalog = build(&state.state, &options()).unwrap();
+        let index = &catalog.projects[0].index;
+        assert!(index.present);
+        assert_eq!((index.indexed, index.bundles), (2, 2));
+        assert!(index.last_indexed_secs.is_some());
+
+        // Judged by the model that built them: current. By another: stale.
+        let model = MockEmbedder::new().model_id().to_string();
+        let judged = |model: &str| {
+            build(
+                &state.state,
+                &CatalogOptions {
+                    expected_model_id: Some(model.to_string()),
+                    ..CatalogOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let catalog = judged(&model);
+        let index = &catalog.projects[0].index;
+        assert_eq!((index.indexed, index.indexed, index.bundles), (2, 2, 2));
+        assert_eq!(
+            catalog.projects[0].local.as_ref().unwrap().index,
+            Segment::Current
+        );
+        let catalog = judged("another-model@1");
+        let index = &catalog.projects[0].index;
+        // BM25 still serves them: the lexical-only segment is every model's.
+        assert_eq!((index.indexed, index.lexical_only, index.other), (0, 2, 0));
+        assert_eq!(catalog.projects[0].imports[0].index, Segment::LexicalOnly);
+        assert_eq!(index.expected_model_id.as_deref(), Some("another-model@1"));
+        let markdown = render_markdown(&catalog);
+        assert!(
+            markdown.contains("stale (0 of 2 bundle(s) current: 2 lexical-only"),
+            "{markdown}"
+        );
+
+        // Another chunker: nothing on disk fits, not even the lexical one.
+        let catalog = build(
+            &state.state,
+            &CatalogOptions {
+                expected_model_id: Some(model),
+                chunk_config: ChunkConfig { max_tokens: 1 },
+            },
+        )
+        .unwrap();
+        let index = &catalog.projects[0].index;
+        assert_eq!((index.indexed, index.lexical_only, index.other), (0, 0, 2));
+        assert_eq!(
+            catalog.projects[0].local.as_ref().unwrap().index,
+            Segment::Other
+        );
     }
 
     #[test]
@@ -1016,8 +1400,18 @@ mod tests {
         let project_root = real_home.join("repo/myproj");
         fs::create_dir_all(&project_root).unwrap();
         let state = alias.join("state/argosy");
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "myproj", 1, 0);
+        let store = Store::at(&state).unwrap();
+        pull::record_project_root_at(&state, &project_root).unwrap();
+        let slug = pull::project_slug(&project_root);
+        let edits: Vec<Edit> = pack_files(bundle("myproj", 1, 0).local.root())
+            .unwrap()
+            .into_iter()
+            .map(|file| Edit::Put {
+                file,
+                expect: Expect::Any,
+            })
+            .collect();
+        store.commit_local_edits(&slug, edits).unwrap();
 
         let mut catalog = build(&state, &options()).unwrap();
         redact_home(&mut catalog, &alias);
@@ -1038,8 +1432,18 @@ mod tests {
         let state = scratch.path().join("home/state/argosy");
         let project_root = scratch.path().join("home/repo/myproj");
         fs::create_dir_all(&project_root).unwrap();
-        let slot = pull::record_project_root_at(&state, &project_root).unwrap();
-        bundle(&slot.join("default"), "myproj", 3, 1);
+        let store = Store::at(&state).unwrap();
+        pull::record_project_root_at(&state, &project_root).unwrap();
+        let slug = pull::project_slug(&project_root);
+        let edits: Vec<Edit> = pack_files(bundle("myproj", 3, 1).local.root())
+            .unwrap()
+            .into_iter()
+            .map(|file| Edit::Put {
+                file,
+                expect: Expect::Any,
+            })
+            .collect();
+        store.commit_local_edits(&slug, edits).unwrap();
 
         let mut catalog = build(&state, &options()).unwrap();
         redact_home(&mut catalog, &scratch.path().join("home"));
@@ -1056,7 +1460,7 @@ mod tests {
         assert!(markdown.contains("documents: 3"), "{markdown}");
         assert!(markdown.contains("skills: 1"), "{markdown}");
         assert!(markdown.contains("- Index: absent"), "{markdown}");
-        // The state root is redacted too.
+        // The state root and the pack paths are redacted too.
         assert!(
             !markdown.contains(&scratch.path().display().to_string()),
             "{markdown}"
@@ -1077,6 +1481,8 @@ mod tests {
                 .unwrap()
                 .contains("# Argosy catalog")
         );
+        // Reading created nothing beside the catalog.
+        assert!(!state.join("store").exists());
     }
 
     #[test]

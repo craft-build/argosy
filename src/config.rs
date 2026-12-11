@@ -174,7 +174,8 @@ pub struct PathsConfig {
     /// Where the embedding model weights are cached; same effect as
     /// `$ARGOSY_EMBED_CACHE_DIR`.
     pub embed_cache_dir: Option<PathBuf>,
-    /// File name of the derived index inside a project's state directory.
+    /// No effect: the index is kept in the store since the cutover. Accepted
+    /// so an existing configuration still loads; removed in a coming release.
     pub index_db_name: Option<String>,
 }
 
@@ -424,7 +425,9 @@ pub enum SearchModeConfig {
 pub struct PackageConfig {
     /// The default artifact format: `"dir"` or `"tar.gz"`.
     pub format: PackageFormatConfig,
-    /// Ship the `.argosy/` index cache in artifacts by default.
+    /// No effect: the index is kept in the store, outside the bundle, since
+    /// the cutover. Accepted so an existing configuration still loads, and
+    /// warned about; removed in a coming release.
     pub include_index: bool,
 }
 

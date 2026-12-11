@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use super::common::*;
 use argosy::LocalArgosy;
-use argosy::context::ProjectContext;
-use argosy::index::Index;
 use argosy::mcp::{ArgosyMcpServer, McpState, ProjectSession, SessionFactory};
+use argosy::store::{EngineSettings, Project, ProjectEngine};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn end_to_end_over_in_process_duplex() {
@@ -66,13 +65,14 @@ async fn end_to_end_over_in_process_duplex() {
             .starts_with("argosy://acme-billing/")),
         "qualified hits, got {search}"
     );
-    // Hits are passage-level; the body lines are what a ranged read can expand.
+    // Hits are passage-level, carrying the file's own text; the body lines
+    // are what a ranged read can expand.
     let hit = &search["hits"].as_array().unwrap()[0];
     assert!(
         hit["passage"]
             .as_str()
-            .is_some_and(|p| !p.is_empty() && p.starts_with("Concept: ")),
-        "hit carries its passage: {hit}"
+            .is_some_and(|p| !p.is_empty() && !p.contains("Concept: ")),
+        "hit carries its passage as written: {hit}"
     );
     assert!(
         hit["chunk_ordinal"].is_number(),
@@ -467,32 +467,38 @@ async fn list_and_read_results_carry_sep2549_cache_hints() {
     server_task.abort();
 }
 
-/// The server needs no project at startup: each call's `cwd` lazily opens an isolated session.
+/// The server needs no project at startup: each call's `cwd` lazily opens an
+/// isolated session. These two projects are still in the layout from before
+/// the store, as an older argosy left them: the first open brings each over.
 #[tokio::test(flavor = "multi_thread")]
 async fn tools_select_their_project_by_cwd() {
     // Real discovery path with an injected state root, so the user's store cannot leak in.
     let state = tempfile::tempdir().unwrap();
-    let state_root = state.path().to_path_buf();
-    let factory: SessionFactory<FakeEmbedder, MemVec> = Arc::new(move |root| {
-        let context = ProjectContext::open_project_with_state(root, &state_root)?;
-        let mut index = Index::new(FakeEmbedder, MemVec::default());
-        index.reconcile(&context)?;
-        Ok(ProjectSession::new(context, index))
-    });
+    let state_root = state.path().join("argosy");
+    let factory: SessionFactory<FakeEmbedder> = {
+        let state_root = state_root.clone();
+        Arc::new(move |root| {
+            let project = Project::open_at(&state_root, root)?;
+            let mut engine = ProjectEngine::open(
+                project.store(),
+                project.slug(),
+                FakeEmbedder,
+                EngineSettings::default(),
+            )?;
+            engine.ensure_indexed(|_| {})?;
+            ProjectSession::new(engine)
+        })
+    };
     let alpha = tempfile::tempdir().unwrap();
     let beta = tempfile::tempdir().unwrap();
-    LocalArgosy::init(
-        argosy::pull::project_argosy_dir_at(state.path(), alpha.path()).join("default"),
-        Some("alpha"),
-        None,
-    )
-    .unwrap();
-    LocalArgosy::init(
-        argosy::pull::project_argosy_dir_at(state.path(), beta.path()).join("default"),
-        Some("beta"),
-        None,
-    )
-    .unwrap();
+    for (root, name) in [(alpha.path(), "alpha"), (beta.path(), "beta")] {
+        LocalArgosy::init(
+            argosy::pull::project_argosy_dir_at(&state_root, root).join("default"),
+            Some(name),
+            None,
+        )
+        .unwrap();
+    }
     assert!(
         !alpha.path().join(".argosy").exists() && !beta.path().join(".argosy").exists(),
         "the project trees stay argosy-free"

@@ -122,16 +122,19 @@ jobs:
       - name: Build the CLI
         run: cargo build
       - name: Scaffold the eval project
+        # The corpus is loaded into the project's local argosy in the store,
+        # as a user would; its manifest replaces the one `init` wrote.
+        env:
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+          XDG_CONFIG_HOME: ${{ runner.temp }}/xdg-config
         run: |
           mkdir -p "$RUNNER_TEMP/project" "$RUNNER_TEMP/xdg-config/argosy" "$RUNNER_TEMP/state"
           if [ "${{ matrix.mode }}" = "lexical" ]; then
             printf 'index {\n    search_mode = "lexical"\n}\n' > "$RUNNER_TEMP/xdg-config/argosy/index.bml"
           fi
-          bundle="$(cd "$RUNNER_TEMP/project" && \
-            XDG_STATE_HOME="$RUNNER_TEMP/state" XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config" \
-            "$GITHUB_WORKSPACE/target/debug/argosy" --json init | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')"
-          cp -R evals/corpus/. "$bundle/"
+          cd "$RUNNER_TEMP/project"
+          "$GITHUB_WORKSPACE/target/debug/argosy" --json init
+          "$GITHUB_WORKSPACE/target/debug/argosy" import --overwrite "$GITHUB_WORKSPACE/evals/corpus"
       - name: Build the index
         working-directory: ${{ runner.temp }}/project
         env:

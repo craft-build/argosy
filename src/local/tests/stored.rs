@@ -548,3 +548,147 @@ fn reads_take_a_fresh_snapshot_each_call() {
         "the directory the pack was read from is untouched"
     );
 }
+
+#[test]
+fn init_creates_the_bundle_in_the_store_and_refuses_a_second() {
+    let scratch = TempDir::new().unwrap();
+    let store = Store::open(scratch.path().join("store")).unwrap();
+    let created = StoredArgosy::init(&store, "p", "notes", Some("Build notes.")).unwrap();
+    assert_eq!(created.slug(), "p");
+    assert_eq!(created.name().unwrap(), "notes");
+    let manifest = String::from_utf8(created.read("argosy.md").unwrap().unwrap()).unwrap();
+    assert!(
+        manifest.contains("name: notes")
+            && manifest.contains("description: Build notes.")
+            && manifest.contains("argosy_version: 0.1.0"),
+        "{manifest}"
+    );
+    assert_eq!(created.read("document/anything.md").unwrap(), None);
+    // What it wrote validates clean, as `argosy init <path>`'s directory does.
+    let bundle = created.argosy().unwrap();
+    let pack = store.open_local("p").unwrap().unwrap();
+    let report = crate::bundle::Argosy::validate_pack(&pack);
+    assert!(report.is_conformant(), "{report}");
+    assert_eq!(bundle.manifest().name(), "notes");
+
+    // A second bundle for the project is refused, naming the one it has;
+    // the first is untouched.
+    let error = StoredArgosy::init(&store, "p", "other", None).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("`notes` is already this project's local bundle"),
+        "{text}"
+    );
+    assert_eq!(
+        String::from_utf8(created.read("argosy.md").unwrap().unwrap()).unwrap(),
+        manifest
+    );
+
+    // A name outside the URI charset is refused before anything is written.
+    let error = StoredArgosy::init(&store, "q", "not a name", None).unwrap_err();
+    assert!(error.to_string().contains("invalid bundle name"), "{error}");
+    assert!(StoredArgosy::open(&store, "q").is_err());
+}
+
+/// The fixture as a directory to import from, with `path` rewritten to
+/// `content` and `extra` added beside it.
+fn incoming(path: &str, content: &str, extra: (&str, &str)) -> TempDir {
+    let dir = fixture_copy("valid-acme-billing");
+    fs::write(dir.path().join(path), content).unwrap();
+    let new = dir.path().join(extra.0);
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::write(new, extra.1).unwrap();
+    dir
+}
+
+#[test]
+fn import_adds_skips_refuses_and_replaces() {
+    let fixture = fixture_copy("valid-acme-billing");
+    let (stored, _scratch) = stored_of(fixture.path());
+    let files = crate::package::pack_files(fixture.path()).unwrap().len();
+    let changed = "---\ntype: Note\ndescription: Changed on disk.\n---\nOther words.\n";
+    let dir = incoming(
+        "document/architecture.md",
+        changed,
+        (
+            "document/new.md",
+            "---\ntype: Note\ndescription: New.\n---\nNew.\n",
+        ),
+    );
+    let before = stored.read("document/architecture.md").unwrap().unwrap();
+
+    // A differing file is refused, and nothing else is taken either.
+    let error = stored.import(dir.path(), false).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("1 file(s)") && text.contains("document/architecture.md"),
+        "{text}"
+    );
+    assert!(
+        text.contains("--overwrite") && text.contains("nothing was imported"),
+        "{text}"
+    );
+    assert_eq!(
+        stored.read("document/architecture.md").unwrap(),
+        Some(before.clone())
+    );
+    assert_eq!(stored.read("document/new.md").unwrap(), None);
+
+    // Told to replace: the new file is added, the changed one replaced, and
+    // the rest was already there.
+    let report = stored.import(dir.path(), true).unwrap();
+    assert_eq!(report.added, ["document/new.md"]);
+    assert_eq!(report.replaced, ["document/architecture.md"]);
+    assert_eq!(report.unchanged, files - 1);
+    assert_eq!(
+        stored.read("document/architecture.md").unwrap(),
+        Some(changed.as_bytes().to_vec())
+    );
+
+    // The same directory again: everything is already there.
+    let report = stored.import(dir.path(), true).unwrap();
+    assert_eq!(report.added, Vec::<String>::new());
+    assert_eq!(report.replaced, Vec::<String>::new());
+    assert_eq!(report.unchanged, files + 1);
+
+    // A file the bundle has and the directory lacks stays.
+    assert!(stored.read("memory/gotchas.md").unwrap().is_some());
+    assert!(
+        fs::read_to_string(dir.path().join("document/new.md")).is_ok(),
+        "the directory is left as it was"
+    );
+}
+
+#[test]
+fn import_refuses_a_bundle_that_would_be_invalid_and_writes_nothing() {
+    let fixture = fixture_copy("valid-acme-billing");
+    let (stored, _scratch) = stored_of(fixture.path());
+    // One concept no write API would have accepted, beside a sound one.
+    let dir = incoming(
+        "document/rate-limit-behavior.md",
+        "---\ntype: Note\ndescription: Rate limits.\n---\nRetries.\n",
+        ("document/broken.md", "# No frontmatter at all\n"),
+    );
+    let before = stored
+        .read("document/rate-limit-behavior.md")
+        .unwrap()
+        .unwrap();
+
+    let error = stored.import(dir.path(), true).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("finding(s) would make the local bundle invalid"),
+        "{text}"
+    );
+    assert!(
+        text.contains("DOC-1") && text.contains("document/broken.md"),
+        "{text}"
+    );
+    assert!(text.contains("nothing was imported"), "{text}");
+    assert_eq!(stored.read("document/broken.md").unwrap(), None);
+    assert_eq!(
+        stored.read("document/rate-limit-behavior.md").unwrap(),
+        Some(before),
+        "a sound file beside the broken one is not imported either"
+    );
+}

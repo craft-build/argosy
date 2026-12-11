@@ -216,7 +216,13 @@ pub fn pull(
 pub enum PreparedUpdate {
     /// The tracked ref resolves to the stored commit: there is nothing to
     /// apply.
-    UpToDate(UpdatePlan),
+    UpToDate {
+        /// What was resolved, for the record.
+        plan: UpdatePlan,
+        /// Whether `argosy.lock` had fallen behind the manifest and was
+        /// written back.
+        lockfile_rewritten: bool,
+    },
     /// A verified candidate is ready to commit. Show [`Update::plan`], then
     /// [`Update::apply`] to move the pin. Dropping the `Update` without
     /// applying it changes nothing.
@@ -289,16 +295,16 @@ pub fn prepare_update(
     if up_to_date {
         // The manifest is the pin. The lockfile may have lagged behind it, if
         // a process died between the two writes: bring it back in line.
-        store.reconcile_lockfile(scope).map_err(|error| {
+        let lockfile_rewritten = store.reconcile_lockfile(scope).map_err(|error| {
             ValidationSnafu {
                 reason: format!("`argosy.lock` was not written back from the manifest: {error}"),
             }
             .build()
         })?;
-        return Ok(PreparedUpdate::UpToDate(plan_of(
-            ChangeCounts::default(),
-            String::new(),
-        )));
+        return Ok(PreparedUpdate::UpToDate {
+            plan: plan_of(ChangeCounts::default(), String::new()),
+            lockfile_rewritten,
+        });
     }
 
     sweep_scratch(&store.root);
@@ -700,16 +706,8 @@ struct Committed {
 }
 
 impl Store {
-    /// The directory of `scope`'s manifest.
-    fn scope_dir(&self, scope: &Scope) -> super::error::Result<PathBuf> {
-        match scope {
-            Scope::Global => Ok(self.global_dir()),
-            Scope::Project(slug) => self.project_dir(slug),
-        }
-    }
-
     /// `scope`'s locks, shared before project, and its directory.
-    fn lock_scope(
+    pub(super) fn lock_scope(
         &self,
         scope: &Scope,
     ) -> super::error::Result<(FileLock, Option<FileLock>, PathBuf)> {
@@ -890,7 +888,7 @@ impl From<&Pin> for LockEntry {
 /// Writes the scope's `argosy.lock` from its manifest when the two differ.
 /// The manifest is authoritative, so a lockfile that cannot be read is
 /// replaced too. Says whether it wrote.
-fn write_lockfile(dir: &Path, manifest: &Manifest) -> std::result::Result<bool, String> {
+pub(super) fn write_lockfile(dir: &Path, manifest: &Manifest) -> std::result::Result<bool, String> {
     let wanted = lockfile_of(manifest);
     if Lockfile::load(dir).is_ok_and(|current| current == wanted) {
         return Ok(false);
@@ -901,7 +899,10 @@ fn write_lockfile(dir: &Path, manifest: &Manifest) -> std::result::Result<bool, 
         .map_err(|error| format!("{error:#}"))
 }
 
-fn warn_lockfile(warnings: &mut Vec<String>, lockfile: &std::result::Result<bool, String>) {
+pub(super) fn warn_lockfile(
+    warnings: &mut Vec<String>,
+    lockfile: &std::result::Result<bool, String>,
+) {
     if let Err(error) = lockfile {
         warnings.push(format!(
             "`argosy.lock` was not written back from the manifest: {error}"
@@ -1296,7 +1297,7 @@ fn short(commit: &str) -> &str {
 /// process got as far as it meant to. It exits without unwinding, as a kill
 /// does: no scratch directory is removed and no lock is released by code.
 #[cfg(test)]
-fn checkpoint(before: &str) {
+pub(super) fn checkpoint(before: &str) {
     if let Ok(after) = std::env::var("ARGOSY_KILL_AFTER") {
         eprintln!("argosy: before {before}");
         if after == before {
@@ -1306,4 +1307,4 @@ fn checkpoint(before: &str) {
 }
 
 #[cfg(not(test))]
-fn checkpoint(_: &str) {}
+pub(super) fn checkpoint(_: &str) {}

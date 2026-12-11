@@ -15,6 +15,23 @@ fn help_documents_the_package_memory_guarantee() {
 }
 
 #[test]
+fn help_documents_import_export_and_history() {
+    for (command, words) in [
+        ("import", &["--overwrite", "refused"][..]),
+        ("export", &["--version", "must not exist"][..]),
+        ("history", &["kept versions"][..]),
+    ] {
+        for word in words {
+            argosy_bin()
+                .args([command, "--help"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(*word));
+        }
+    }
+}
+
+#[test]
 fn help_documents_the_catalog_write_target_and_redaction() {
     argosy_bin()
         .args(["catalog", "--help"])
@@ -44,7 +61,7 @@ fn help_documents_the_index_default_location_and_model_download() {
         .args(["index", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("index.db"))
+        .stdout(predicate::str::contains("store"))
         .stdout(predicate::str::contains("state dir"));
 
     argosy_bin()

@@ -6,8 +6,6 @@ use predicates::prelude::*;
 
 use tempfile::TempDir;
 
-use argosy::pull;
-
 use super::common::*;
 
 const GOOD_RULES: &str = "\
@@ -119,15 +117,7 @@ fn convert_styleguide_without_yaml_files_warns_on_stderr() {
 #[test]
 fn convert_styleguide_defaults_to_project_argosy() {
     let scratch = TempDir::new().unwrap();
-    let project = scratch.path().join("project");
-    fs::create_dir_all(&project).unwrap();
-    let xdg = xdg_state_home(&scratch);
-    let target = pull::project_argosy_dir_at(&xdg.join("argosy"), &project).join("default");
-    copy_dir(&fixture("valid-acme-billing"), &target);
-    let cache = target.join(".argosy");
-    if cache.exists() {
-        fs::remove_dir_all(&cache).unwrap();
-    }
+    let (project, xdg) = fixture_project(&scratch);
     let yaml_dir = scratch.path().join("yaml");
     fs::create_dir_all(&yaml_dir).unwrap();
     fs::write(yaml_dir.join("rust.yaml"), GOOD_RULES).unwrap();
@@ -140,8 +130,16 @@ fn convert_styleguide_defaults_to_project_argosy() {
         .success()
         .stdout(predicate::str::contains("written: 2 rule(s)"));
 
+    // The rule is in the store, and comes back out with an export.
+    let exported = scratch.path().join("exported");
+    argosy_bin()
+        .args(["export", "acme-billing", exported.to_str().unwrap()])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success();
     assert!(
-        target
+        exported
             .join("styleguide/rust/error-handling/no-unwrap-in-prod.md")
             .is_file()
     );
@@ -196,7 +194,7 @@ fn convert_import_reconciles_the_index() {
         .env("XDG_STATE_HOME", &xdg)
         .assert()
         .success()
-        .stdout(predicate::str::contains("index reconciled: 1 upserted"));
+        .stdout(predicate::str::contains("index: 1 bundle(s) built"));
 
     let output = argosy_bin()
         .args(["--json", "index", "query", "never call unwrap", "-k", "5"])

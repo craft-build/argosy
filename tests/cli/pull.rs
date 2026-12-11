@@ -2,11 +2,10 @@
 
 use std::fs;
 
+use argosy::store::imports::Scope;
 use predicates::prelude::*;
 
 use tempfile::TempDir;
-
-use argosy::pull;
 
 use super::common::*;
 
@@ -18,7 +17,6 @@ fn pull_clones_a_remote_bundle_into_the_project() {
     let project = scratch.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let xdg = xdg_state_home(&scratch);
-    let store = pull::project_argosy_dir_at(&xdg.join("argosy"), &project);
 
     argosy_bin()
         .args(["pull", repo.to_str().unwrap(), "company-rules"])
@@ -28,7 +26,18 @@ fn pull_clones_a_remote_bundle_into_the_project() {
         .success()
         .stdout(predicate::str::contains("pulled acme-billing 0.3.1 into"))
         .stdout(predicate::str::contains("company-rules"));
-    assert!(store.join("company-rules/argosy.md").is_file());
+    // Stored as a pack and listed in the project's manifest: no checkout anywhere.
+    let import = store(&xdg)
+        .manifest(&Scope::project(slug(&project)))
+        .unwrap()
+        .imports["company-rules"]
+        .clone();
+    assert!(
+        state(&xdg)
+            .join("store/shared/packs")
+            .join(format!("{}.pack", import.pack))
+            .is_file()
+    );
     assert!(!project.join(".argosy").exists(), "tree stays argosy-free");
 
     argosy_bin()
@@ -51,7 +60,6 @@ fn pull_of_a_non_argosy_repo_leaves_no_checkout() {
     let project = scratch.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let xdg = xdg_state_home(&scratch);
-    let store = pull::project_argosy_dir_at(&xdg.join("argosy"), &project);
 
     argosy_bin()
         .args(["pull", repo.to_str().unwrap(), "notargosy"])
@@ -61,7 +69,13 @@ fn pull_of_a_non_argosy_repo_leaves_no_checkout() {
         .failure()
         .code(1)
         .stderr(predicate::str::contains("not an argosy"));
-    assert!(!store.join("notargosy").exists());
+    assert!(
+        !store(&xdg)
+            .manifest(&Scope::project(slug(&project)))
+            .unwrap()
+            .imports
+            .contains_key("notargosy")
+    );
 }
 
 #[test]
@@ -77,10 +91,14 @@ fn pull_global_installs_into_the_user_store() {
         .env("HOME", &fake_home)
         .assert()
         .success();
+    let store = argosy::store::Store::at(&fake_home.join(".local/state/argosy")).unwrap();
+    let global = store.manifest(&Scope::Global).unwrap();
+    assert!(global.imports.contains_key("shared-rules"));
     assert!(
         fake_home
-            .join(".local/state/argosy/global/shared-rules/argosy.md")
-            .is_file()
+            .join(".local/state/argosy/store/global/argosy.lock")
+            .is_file(),
+        "the lockfile is written beside the global manifest"
     );
 }
 

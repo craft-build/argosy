@@ -6,16 +6,15 @@ use std::path::{Component, Path, PathBuf};
 
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::bundle::{Argosy, Manifest, Namespace};
+use crate::bundle::{Argosy, Namespace};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{ConceptExistsSnafu, ConceptNotFoundSnafu, IoSnafu, Result, ValidationSnafu};
 use crate::store::{Digest, Expect};
-use yaml_serde::{Mapping, Value};
 
 use super::LocalArgosy;
 use super::{
-    Deleted, Promotion, PromotionTarget, Written, check_delete, file_path, prepare_write,
-    promotion_draft, resolve_rel, unmet,
+    Deleted, Promotion, PromotionTarget, Written, check_bundle_name, check_delete, file_path,
+    initial_manifest, prepare_write, promotion_draft, resolve_rel, unmet,
 };
 
 impl LocalArgosy {
@@ -59,14 +58,7 @@ impl LocalArgosy {
                 &owned_name
             }
         };
-        ensure!(
-            crate::bundle::is_safe_bundle_name(name),
-            ValidationSnafu {
-                reason: format!(
-                    "invalid bundle name `{name}`: only [A-Za-z0-9._-] are allowed (the name appears in `argosy://` URIs)"
-                )
-            }
-        );
+        check_bundle_name(name)?;
         ensure!(
             !root.join("argosy.md").exists(),
             ValidationSnafu {
@@ -81,20 +73,7 @@ impl LocalArgosy {
                 path: root.join(namespace),
             })?;
         }
-        let mut frontmatter = Mapping::new();
-        let mut field = |key: &str, value: &str| {
-            frontmatter.insert(
-                Value::String(key.to_string()),
-                Value::String(value.to_string()),
-            );
-        };
-        field("type", Manifest::TYPE);
-        field("name", name);
-        field("argosy_version", "0.1.0");
-        if let Some(description) = description {
-            field("description", description);
-        }
-        let concept = Concept::new(frontmatter, format!("# {name}\n"))?;
+        let concept = initial_manifest(name, description)?;
         concept.to_file(root.join("argosy.md"))?;
         Self::open(root)
     }

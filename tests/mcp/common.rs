@@ -2,14 +2,12 @@
 //! rmcp client over a real rmcp `ServerHandler`, plus local public-trait doubles
 //! (the crate's `pub(crate)` doubles are invisible from an integration test).
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use argosy::Namespace;
-use argosy::context::{ProjectContext, QualifiedConceptId};
-use argosy::index::{EmbeddingProvider, EmbeddingUnit, Filter, Index, SearchHit, VectorStore};
+use argosy::index::EmbeddingProvider;
 use argosy::mcp::{McpState, ProjectSession, SessionFactory};
 use argosy::{Concept, LocalArgosy, Result};
 use tempfile::TempDir;
@@ -51,138 +49,6 @@ impl EmbeddingProvider for FakeEmbedder {
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(texts.iter().map(|t| Self::embed_one(t)).collect())
-    }
-}
-
-/// In-memory cosine store over the public [`VectorStore`] trait.
-#[derive(Default)]
-pub(crate) struct MemVec {
-    model_id: Option<String>,
-    dimensions: Option<usize>,
-    units: HashMap<(QualifiedConceptId, u32), EmbeddingUnit>,
-}
-
-pub(crate) fn matches_filter(unit: &EmbeddingUnit, filter: &Filter) -> bool {
-    let qid = &unit.concept;
-    if let Some(ns) = &filter.namespaces
-        && !ns.contains(&qid.namespace)
-    {
-        return false;
-    }
-    if let Some(argosies) = &filter.argosies
-        && !argosies.contains(&qid.argosy)
-    {
-        return false;
-    }
-    if let Some(types) = &filter.concept_types
-        && unit
-            .meta
-            .concept_type
-            .as_ref()
-            .is_none_or(|t| !types.contains(t))
-    {
-        return false;
-    }
-    if let Some(tags) = &filter.tags {
-        if tags.is_empty() {
-            return false;
-        }
-        if !tags.iter().any(|t| unit.meta.tags.contains(t)) {
-            return false;
-        }
-    }
-    if let Some(language) = &filter.language
-        && unit.meta.language.as_deref() != Some(language.as_str())
-    {
-        return false;
-    }
-    if let Some(category) = &filter.category
-        && unit.meta.category.as_deref() != Some(category.as_str())
-    {
-        return false;
-    }
-    true
-}
-
-impl VectorStore for MemVec {
-    fn model_id(&self) -> Option<&str> {
-        self.model_id.as_deref()
-    }
-
-    fn set_model_id(&mut self, id: &str) -> Result<()> {
-        self.model_id = Some(id.to_string());
-        Ok(())
-    }
-
-    fn recorded_dimensions(&self) -> Option<usize> {
-        self.dimensions
-    }
-
-    fn upsert(&mut self, units: &[EmbeddingUnit]) -> Result<()> {
-        // Replace each concept's units wholesale, like the sqlite store.
-        let replaced: std::collections::HashSet<&QualifiedConceptId> =
-            units.iter().map(|u| &u.concept).collect();
-        self.units.retain(|(qid, _), _| !replaced.contains(qid));
-        for unit in units {
-            if self.dimensions.is_none() && !unit.vector.is_empty() {
-                self.dimensions = Some(unit.vector.len());
-            }
-            self.units
-                .insert((unit.concept.clone(), unit.chunk_ordinal), unit.clone());
-        }
-        Ok(())
-    }
-
-    fn remove_concept(&mut self, concept: &QualifiedConceptId) -> Result<()> {
-        self.units.retain(|(qid, _), _| qid != concept);
-        Ok(())
-    }
-
-    fn unit_hashes(&self) -> Result<HashMap<QualifiedConceptId, String>> {
-        let mut out = HashMap::new();
-        for unit in self.units.values() {
-            out.insert(unit.concept.clone(), unit.text_hash.clone());
-        }
-        Ok(out)
-    }
-
-    fn clear(&mut self) -> Result<()> {
-        self.units.clear();
-        self.model_id = None;
-        self.dimensions = None;
-        Ok(())
-    }
-
-    fn search(&self, vector: &[f32], k: usize, filter: &Filter) -> Result<Vec<SearchHit>> {
-        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
-        let norm = |a: &[f32]| dot(a, a).sqrt();
-        let qnorm = norm(vector);
-        let mut hits: Vec<SearchHit> = self
-            .units
-            .values()
-            .filter(|u| matches_filter(u, filter))
-            .map(|u| {
-                let denom = qnorm * norm(&u.vector);
-                let score = if denom > 0.0 {
-                    dot(vector, &u.vector) / denom
-                } else {
-                    0.0
-                };
-                SearchHit {
-                    concept: u.concept.clone(),
-                    score,
-                    meta: u.meta.clone(),
-                    chunk_ordinal: u.chunk_ordinal,
-                    heading_path: u.heading_path.clone(),
-                    start_line: u.start_line,
-                    end_line: u.end_line,
-                    passage: u.passage.clone(),
-                }
-            })
-            .collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(k);
-        Ok(hits)
     }
 }
 
@@ -231,41 +97,87 @@ pub(crate) fn import_fixture() -> TempDir {
     tmp
 }
 
+/// The slug the rig's project goes by in its store.
+pub(crate) const SLUG: &str = "p";
+
+/// The commit the rig's import is pinned to.
+pub(crate) fn import_commit() -> String {
+    format!("{:0>40}", "c0ffee")
+}
+
 pub(crate) struct Rig {
-    pub(crate) _local: TempDir,
-    pub(crate) _imported: TempDir,
+    /// The scratch directory: the store's parent, kept alive for the test.
+    pub(crate) _scratch: TempDir,
+    /// The store holding the rig's project; the code-tool tests write to it.
+    #[allow(dead_code)] // unread in a build without `code-tools`
+    pub(crate) store: argosy::store::Store,
     /// The cwd passed to tool calls (any root maps to the fixture session).
     pub(crate) cwd: PathBuf,
-    pub(crate) state: McpState<FakeEmbedder, MemVec>,
+    pub(crate) state: McpState<FakeEmbedder>,
+}
+
+/// The fixture's files, as the store holds them.
+fn edits(dir: &Path) -> Vec<argosy::store::Edit> {
+    use argosy::store::{Edit, Expect};
+    argosy::package::pack_files(dir)
+        .unwrap()
+        .into_iter()
+        .map(|file| Edit::Put {
+            file,
+            expect: Expect::Any,
+        })
+        .collect()
+}
+
+/// A store holding the rig's project: `valid-acme-billing` committed as its
+/// local bundle, `acme-shared` installed as its import.
+pub(crate) fn rig_store(scratch: &TempDir) -> argosy::store::Store {
+    use argosy::store::{Integrity, Pin, Store};
+    let store = Store::open(scratch.path().join("store")).unwrap();
+    store
+        .commit_local_edits(SLUG, edits(fixture_copy("valid-acme-billing").path()))
+        .unwrap();
+    store
+        .install_project(
+            SLUG,
+            "acme-shared",
+            Pin {
+                url: "https://github.com/acme/shared".to_string(),
+                reference: "main".to_string(),
+                commit: import_commit(),
+                integrity: Integrity::NoSidecar,
+            },
+            argosy::package::pack_files(import_fixture().path()).unwrap(),
+        )
+        .unwrap();
+    store
 }
 
 pub(crate) fn rig() -> Rig {
-    let local = fixture_copy("valid-acme-billing");
-    let imported = import_fixture();
-    let factory: SessionFactory<FakeEmbedder, MemVec> = {
-        let local_root = local.path().to_path_buf();
-        let imported_root = imported.path().to_path_buf();
-        // Grants the import its claimed tier; an unconfigured import reads `unverified`.
-        let trust = argosy::trust::TrustPolicy::from_caps(
-            [(
-                "acme-shared".to_string(),
-                argosy::trust::TrustTier::MachineConfirmed,
-            )]
-            .into_iter()
-            .collect(),
-        );
-        Arc::new(move |_root| {
-            let context = ProjectContext::open(&local_root, [imported_root.clone()])?;
-            let mut index = Index::new(FakeEmbedder, MemVec::default());
-            index.reconcile(&context)?;
-            Ok(ProjectSession::new(context, index).with_trust_policy(trust.clone()))
-        })
-    };
+    use argosy::store::{EngineSettings, ProjectEngine};
+    let scratch = tempfile::tempdir().unwrap();
+    let store = rig_store(&scratch);
+    // Grants the import its claimed tier; an unconfigured import reads `unverified`.
+    let trust = argosy::trust::TrustPolicy::from_caps(
+        [(
+            "acme-shared".to_string(),
+            argosy::trust::TrustTier::MachineConfirmed,
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let opened = store.clone();
+    let factory: SessionFactory<FakeEmbedder> = Arc::new(move |_root| {
+        let mut engine =
+            ProjectEngine::open(&opened, SLUG, FakeEmbedder, EngineSettings::default())?;
+        engine.ensure_indexed(|_| {})?;
+        Ok(ProjectSession::new(engine)?.with_trust_policy(trust.clone()))
+    });
     Rig {
-        cwd: local.path().to_path_buf(),
-        _local: local,
-        _imported: imported,
+        cwd: scratch.path().join("project"),
         state: McpState::new(factory),
+        store,
+        _scratch: scratch,
     }
 }
 

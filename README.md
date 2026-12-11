@@ -18,18 +18,25 @@ The bundle format follows the [Open Knowledge Format][okf]
 Argosy data never lives in the project tree — agents working the tree
 would read the markdown directly, bypassing the argosy MCP tools.
 Everything lives under the user's argosy state dir (`$XDG_STATE_HOME/argosy`,
-default `~/.local/state/argosy`):
+default `~/.local/state/argosy`), in one **store** per machine:
 
 ```
 <state>/
-├── global/                   user-wide read-only imports (argosy pull --global)
-│   └── <name>/
 ├── README.md                 generated global catalog (argosy catalog --write)
-└── projects/<slug>/          one slot per project, keyed by its root path
-    ├── .project-root         the slot's canonical project root (sidecar)
-    ├── default/              the local, writable bundle (argosy init)
-    ├── <name>/               pulled read-only imports (argosy pull)
-    └── index.db              the derived hybrid index (argosy index build)
+├── projects/<slug>/          one slot per project, keyed by its root path
+│   ├── .project-root         the slot's canonical project root (sidecar)
+│   └── default.pre-store     the local bundle as an earlier argosy kept it (after upgrading)
+└── store/
+    ├── shared/               every pulled bundle, stored once whoever imports it
+    │   ├── packs/            content: one immutable, digest-checked pack per bundle version
+    │   └── index/            their index segments: passages, postings and vectors, per model
+    ├── global/MANIFEST       the bundles every project sees (argosy pull --global)
+    │   └── argosy.lock       written from the manifest; carry it to another machine
+    └── projects/<slug>/
+        ├── MANIFEST          this project's local bundle and imports
+        ├── argosy.lock       written from the manifest
+        ├── packs/, index/    the writable local argosy and its index
+        └── (kept versions)   the local bundle's history (argosy history)
 ```
 
 `<slug>` is the project directory's name plus a short hash of its
@@ -37,6 +44,11 @@ absolute path (e.g. `craft-1a2b3c4d`), so same-named projects never
 collide. The `.project-root` sidecar is written when the slot is created
 (`argosy init`, a project-scoped `argosy pull`), letting the catalog map
 each slot back to its project and flag stale slots.
+
+The local bundle has no directory of its own any more: its only copy is
+the store's pack. `argosy export` writes it back out as files — for a
+backup, for git, or to hand-edit and `argosy import` again — and the
+store keeps its recent versions, so a bad edit can be undone.
 
 Each bundle holds four reserved namespaces — `document/` (curated prose),
 `skill/` (harness skills), `memory/` (session learnings, never packaged),
@@ -62,7 +74,9 @@ cargo install --path .
 # 1. Create this project's local bundle (named after the directory).
 argosy init
 
-# 2. Add knowledge (or let your harness do it via MCP, below).
+# 2. Add knowledge: files you already have, a shared argosy, or let your
+#    harness write memory through MCP (below).
+argosy import ~/notes/my-project
 argosy pull https://github.com/your-org/shared-argosy company-rules
 
 # 3. Build the search index (hybrid BM25 + vectors).
@@ -248,30 +262,35 @@ Imported books are shared content, so they are never taken at their word:
 
 - **Integrity sidecar.** `argosy package` emits an `argosy-integrity.txt`
   sidecar (one SHA-256 per file). `argosy pull` verifies it after cloning —
-  a book whose sidecar disagrees with its contents is refused and leaves no
-  checkout — and records what it verified in a stamp beside the checkout
-  (`<name>.import-integrity`, outside the cloned tree). Every later open
-  re-verifies against that stamp: content tampered with after the pull, a
-  deleted sidecar, or a rewritten "self-consistent" one all fail closed.
-  A tampered import is *excluded* from the session (never served) and
-  reported under `excluded` in the `argosy://_argosys` resource and as
-  `INTEGRITY FAILED` in the catalog; `argosy remove` it and re-pull. A
-  book that ships no sidecar was never packaged and simply has nothing to
-  verify.
-- **Pinned, reproducible imports.** Every pull records a pin in
-  `argosy.lock` beside the checkouts — source URL, tracked ref, and the
-  exact commit whose integrity was verified — so a book can never silently
-  change underneath you: re-pulling a pinned import reproduces the pinned
-  commit, and a pin that can no longer be checked out upstream (a rug pull
-  by force-push) fails loudly instead of falling back to the new HEAD.
-  `argosy update` is the only thing that moves a pin, and it shows the
-  unified diff of `skill/` and `styleguide/` — the namespaces that steer
-  agents — plus per-namespace change counts, verifies the new commit with
-  the same pull-time checks, and asks before replacing anything (the old
-  checkout survives any refusal untouched). `argosy sync` materializes a
-  whole lockfile at its pins (from another machine with `--from`), which is
-  how a team reproduces one store on many machines without argosy ever
-  writing into the project tree.
+  a book whose sidecar disagrees with its contents is refused and stores
+  nothing. An accepted clone becomes a *pack*: one immutable file whose
+  name is the hash of its file list, and every read through it is checked
+  against the digest its table records. Content tampered with after the
+  pull, a deleted sidecar, or a rewritten "self-consistent" one all fail
+  that check, so a tampered import is *excluded* from the session (never
+  served) and reported under `excluded` in the `argosy://_argosys` resource
+  and as `INTEGRITY FAILED` in the catalog; `argosy remove` it and re-pull.
+  A book that ships no sidecar was never packaged and simply has nothing to
+  verify: argosy hashes its files itself.
+- **Pinned, reproducible imports.** Every pull records a pin in the
+  project's manifest — source URL, tracked ref, and the exact commit whose
+  integrity was verified — and writes it out to `argosy.lock`
+  (`<state>/store/projects/<slug>/argosy.lock`, or under `store/global/`
+  for a global import), so a book can never silently change underneath you:
+  re-pulling a pinned import reproduces the pinned commit, and a pin that
+  can no longer be checked out upstream (a rug pull by force-push) fails
+  loudly instead of falling back to the new HEAD. The manifest is
+  authoritative and the lockfile is written back from it after every
+  change; editing the lockfile changes nothing, and `argosy update` and
+  `argosy sync` bring a lagging one back in line. `argosy update` is the
+  only thing that moves a pin, and it shows the unified diff of `skill/`
+  and `styleguide/` — the namespaces that steer agents — plus per-namespace
+  change counts, verifies the new commit with the same pull-time checks,
+  and asks before replacing anything (the old version stays stored through
+  any refusal). `argosy sync --from <lockfile>` fetches the pins a lockfile
+  carried from another machine holds, which is how a team reproduces one
+  store on many machines without argosy ever writing into the project
+  tree.
 - **Provenance-capped trust tiers.** A skill's `verified` frontmatter is
   relayed verbatim only for your local book. An import's self-claim is
   capped at what *you* configured for it, defaulting to `unverified` —
@@ -345,16 +364,19 @@ resolved configuration and `argosy config --json` prints it as JSON.
 
 | Command | What it does |
 |---|---|
-| `argosy init [path]` | Create a bundle (manifest + reserved namespaces). |
-| `argosy validate <path>` | Structural + namespace-contract validation with requirement IDs (`--namespace` scopes one namespace). |
-| `argosy pull <url> <name>` | `git clone` an external argosy into the project's argosy store under the state dir (`--global` for the user-wide store) and record its pin in `argosy.lock`; a pinned-but-missing checkout is re-cloned at its pinned commit, not at whatever the remote serves now. |
-| `argosy update <name>` | Move one import's pin to what its tracked ref resolves to now — after showing the `skill/`/`styleguide/` diff and re-verifying integrity (`--dry-run` previews, `--yes` applies unattended, `--reference` follows another branch or tag). Update candidates and swap backups live under `<store>/.updates/`, where checkout discovery never enumerates them. |
-| `argosy remove <name>` | Delete one import's checkout (and its integrity stamp and pin). |
-| `argosy sync` | Bring the store in line with its pins: clone missing checkouts at their pinned commit, report drifted ones (`--from <lockfile>` adopts pins carried from another machine first). |
-| `argosy index build` / `status` / `query` / `eval` | Build/diff/search the hybrid index (BM25 + vectors) at `<state>/projects/<slug>/index.db`; embeddings come from the local animist/tract backend by default (see [Embedding backends](#embedding-backends)) or a remote server configured in `index.embedding.remote`; with `index.search_mode = "lexical"` in the user config the model is never downloaded and search is BM25-only. `eval` scores a labeled dataset (recall@k, MRR) and exits 1 below its floors. |
-| `argosy package <src> <dest>` | Distributable copy (`--format tar.gz`), integrity sidecar, `memory/` always excluded. |
-| `argosy convert styleguide <yaml-dir>` | Import legacy YAML rule sets as styleguide concepts (additive, re-runnable). |
-| `argosy catalog` | Generate the global catalog of every project slot (markdown; `--json` for machine output, `--write` to `<state>/README.md`, `--redact-home` to rewrite home paths as `~`). |
+| `argosy init [path]` | Create a bundle. With a path, an authored one in a directory (manifest + reserved namespaces); without one, this project's local bundle in the store, named after the project directory. |
+| `argosy import <dir>` | Load a bundle directory's files into this project's local bundle: added where absent, skipped where identical, refused where they differ unless `--overwrite`. Nothing is deleted. |
+| `argosy export <name> <dir>` | Write an installed bundle out as files: the local bundle by its manifest name, an import by its name. `--version <digest>` writes a kept older version of the local bundle. The directory must not exist. |
+| `argosy history` | List the kept versions of this project's local bundle and what each changed (the newest 3, plus the last of each day for 14 days). |
+| `argosy validate [path]` | Structural + namespace-contract validation with requirement IDs (`--namespace` scopes one namespace). Without a path: this project's local bundle in the store. |
+| `argosy pull <url> <name>` | `git clone` an external argosy into the store and list it among this project's imports (`--global` for every project), recording its pin in the manifest and `argosy.lock`; a pinned import whose pack is missing is fetched again at its pinned commit, not at whatever the remote serves now. Vectors are built at the end, so the first session does not wait. |
+| `argosy update <name>` | Move one import's pin to what its tracked ref resolves to now — after showing the `skill/`/`styleguide/` diff and re-verifying integrity (`--dry-run` previews, `--yes` applies unattended, `--reference` follows another branch or tag). |
+| `argosy remove <name>` | Drop one import from the manifest and its pin; storage no project lists any more is cleaned up. |
+| `argosy sync` | Bring the scope in line with its pins: fetch imports whose pack is missing at their pinned commit, report a carried lockfile that disagrees with the manifest (`--from <lockfile>` carries pins from another machine). |
+| `argosy index build` / `status` / `query` / `eval` | Build/inspect/search the hybrid index (BM25 + vectors) in the store under the state dir; embeddings come from the local animist/tract backend by default (see [Embedding backends](#embedding-backends)) or a remote server configured in `index.embedding.remote`; with `index.search_mode = "lexical"` in the user config the model is never downloaded and search is BM25-only. `eval` scores a labeled dataset (recall@k, MRR) and exits 1 below its floors. |
+| `argosy package [src] <dest>` | Distributable copy (`--format tar.gz`), integrity sidecar, `memory/` always excluded. Without a source: this project's local bundle in the store. `--include-index` has no effect any more (the index lives outside the bundle) and says so. |
+| `argosy convert styleguide <yaml-dir> [path]` | Import legacy YAML rule sets as styleguide concepts (additive, re-runnable). Without a path: this project's local bundle in the store. |
+| `argosy catalog` | Generate the global catalog of every project the store holds (markdown; `--json` for machine output, `--write` to `<state>/README.md`, `--redact-home` to rewrite home paths as `~`). Slots from before the store that have not been opened yet are listed as not migrated. |
 | `argosy agent reviewer <harness>` | Install the read-only `reviewer` subagent definition into a harness (`opencode`, `claude`, `kiro-cli`); `--force` replaces an existing one. |
 | `argosy mcp` | Serve argosys over MCP on stdio; every tool call selects its project with `cwd` (no argosy needed at startup), sessions open lazily and are cached under a TTL/LRU bound (so an idle project session reopens and picks up new imports). |
 | `argosy models list` | The built-in decision models (`laya`) and whether the pinned revision is in `$ARGOSY_DECISION_CACHE_DIR` (else the platform cache dir); `--json` for the record per model. |
@@ -366,8 +388,8 @@ with `--quiet`; exit codes: `0` success, `1` failure, `2` usage.
 ## Catalog
 
 With many repositories and worktrees, the state dir is hard to reason
-about. `argosy catalog` regenerates a read-only index of every project
-slot — never hand-edit it:
+about. `argosy catalog` regenerates a read-only index of every project the
+store holds, from its manifests — never hand-edit it:
 
 ```sh
 argosy catalog            # markdown to stdout
@@ -377,13 +399,57 @@ argosy catalog --write    # materialize <state>/README.md
 
 For each project it reports the canonical root, slug and path hash, the
 local (writable) bundle and its read-only imports, the active global
-argosies, per-namespace content counts, semantic-index status, and
-duplicate concept ids across active bundles. A slot whose recorded
-project directory has disappeared is flagged stale. `--redact-home`
-(or `catalog.redact_home` in `argosy.bml`) rewrites home-directory
-prefixes as `~`. Coding agents can read the same document through MCP at
-`argosy://catalog`. The catalog file lives outside every bundle, so
-packaging never includes it.
+argosies, per-namespace content counts, which bundles have an index
+segment for the configured model, and duplicate concept ids across active
+bundles. A project whose recorded directory has disappeared is flagged
+stale. `--redact-home` (or `catalog.redact_home` in `argosy.bml`) rewrites
+home-directory prefixes as `~`. Coding agents can read the same document
+through MCP at `argosy://catalog`. The catalog file lives outside every
+bundle, so packaging never includes it.
+
+## Backup: export and import
+
+The store holds the only copy of a project's local bundle — its memory
+above all, which has no upstream to pull again. Two commands move bundles
+in and out as ordinary files:
+
+```sh
+argosy export my-project ~/backups/my-project                     # the local bundle, as files
+argosy export my-project ~/backups/my-project --version <digest>   # a kept older one
+argosy import ~/notes/my-project                                   # load files back in
+```
+
+`export` writes every file byte for byte (a round trip through `import`
+reproduces the original exactly) and never writes over an existing
+directory. `import` adds files the bundle lacks, leaves identical ones
+alone, and refuses a file that differs unless `--overwrite` says to take
+the directory's version; it validates the bundle as it would be left and
+imports nothing if that bundle would be invalid. Hand-editing memory
+therefore becomes export, edit, import. `argosy history` lists the kept
+versions of the local bundle, and `export --version` writes one back out.
+
+## Upgrading from 0.9
+
+Earlier versions kept each project's local bundle in
+`<state>/projects/<slug>/default` and its imports as git checkouts beside
+it. Nothing has to be done by hand: the first command that opens a project
+in this version copies that bundle into the store file by file, reads the
+copy back and compares every file with the original, and only then
+renames the directory to `default.pre-store` — it is never deleted. Pulled
+checkouts are stored the same way, with their pins; one that fails its
+integrity check is reported and left where it is. Global checkouts are
+brought over the first time any command opens the global scope. Vectors
+are built again once per machine.
+
+Two versions on one machine are safe for the store but not for the older
+`argosy`, which can no longer read the bundle after the rename. If it
+writes into `default/` again, the next open takes in the files the store
+lacks and reports any that differ instead of choosing one.
+
+Going back means exporting the local bundle and restoring it to the old
+location: `argosy export <name> <dir>`, then move `<dir>` to
+`<state>/projects/<slug>/default` (removing the `default.pre-store`
+directory first).
 
 ## Embedding backends
 
@@ -452,8 +518,8 @@ them is an ordinary identity mismatch too: `index status` reports it and the
 next `index build` performs one full rebuild. Switching backend or model works
 the same way. A custom entry's `<hash>` follows its configured paths, not the
 files' contents: replacing a model file in place keeps the old vectors, so
-delete the index db and run `index build` again. Integer fields argosy owns
-(`dimensions`) take plain literals; fields typed by animist inside custom
+delete the project's `index/` directory in the store and run `index build`
+again. Integer fields argosy owns(`dimensions`) take plain literals; fields typed by animist inside custom
 `tract.models` entries need BarkML's suffix (`256u32`).
 
 ## Retrieval eval
@@ -480,8 +546,11 @@ the corpus provenance, and the label-pruning policy.
 
 ## Library
 
-Everything above is a thin wrapper over the `argosy` crate
-(`Argosy`, `LocalArgosy`, `ProjectContext`, `Index`); custom embedding
-and vector-store backends implement the `EmbeddingProvider` /
-`VectorStore` traits. See `docs/specification.md` for the format and
+Everything above is a thin wrapper over the `argosy` crate: `Argosy` opens
+and validates a bundle from a directory or a pack, `LocalArgosy` writes an
+authored one in a directory, `StoredArgosy` writes a project's local
+bundle through the `Store`, and `ProjectEngine` opens, indexes and
+searches a project the store holds (a custom embedding backend implements
+`EmbeddingProvider`). See `docs/specification.md` for the format and
+requirement IDs, and `docs/store_design.md` for the store.
 requirement IDs.

@@ -247,7 +247,7 @@ pub(super) fn sweep_stale_specs(
 pub(super) const PARTIAL_SUFFIX: &str = ".partial";
 
 /// The pack and spec a segment's file name names.
-fn segment_name(name: &OsStr) -> Option<(Digest, Digest)> {
+pub(super) fn segment_name(name: &OsStr) -> Option<(Digest, Digest)> {
     let mut parts = name.to_str()?.split('.');
     let pack = parts.next()?.parse().ok()?;
     let spec = parts.next()?.parse().ok()?;

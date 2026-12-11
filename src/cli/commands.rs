@@ -2,13 +2,18 @@
 //! formatting. Any real logic here is a bug — it belongs in the library.
 
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 #[cfg(feature = "default-index")]
-use argosy::index::{EvalDataset, Filter, Query};
-use argosy::package::{ImportReport, PackageOptions, PackageReport};
-use argosy::{Argosy, LocalArgosy, Namespace, ValidationReport};
+use argosy::index::{EvalDataset, Filter};
+use argosy::package::{PackageOptions, PackageReport};
+#[cfg(feature = "default-index")]
+use argosy::store::IndexState;
+use argosy::store::imports::{Change, Scope, SyncStatus};
+use argosy::store::{EnsureReport, Project, Store};
+use argosy::{Argosy, LocalArgosy, Namespace, StoredArgosy, ValidationReport};
 
 use crate::cli::args::*;
 #[cfg(feature = "default-index")]
@@ -18,35 +23,19 @@ use argosy::Config;
 use argosy::Result;
 
 pub(super) fn cmd_init(out: &Output, args: &InitArgs) -> Result<ExitCode> {
-    let default_project_path = args.path.is_none();
-    // With the implicit project target, the bundle is named after the
-    // project directory, not the state-dir slug.
-    let (path, dir_name) = if default_project_path {
-        let cwd = current_dir()?;
-        let name = cwd.file_name().map(|n| n.to_string_lossy().into_owned());
-        // The catalog maps this root record back to the slot to flag stale ones.
-        argosy::pull::record_project_root(&cwd)?;
-        (
-            argosy::pull::project_argosy_dir(&cwd)?.join(argosy::pull::LOCAL_ARGOSY_NAME),
-            name,
-        )
-    } else {
-        (
-            args.path.clone().expect("checked default_project_path"),
-            None,
-        )
+    let Some(path) = &args.path else {
+        return init_in_store(out, args);
     };
-    let name = args.name.clone().or(dir_name);
-    let local = LocalArgosy::init(&path, name.as_deref(), args.description.as_deref())?;
+    // An authored bundle in a directory: the name defaults to the directory's.
+    let local = LocalArgosy::init(path, args.name.as_deref(), args.description.as_deref())?;
+    let manifest = local.manifest();
     if out.json {
-        let manifest = local.manifest();
         out.json(&serde_json::json!({
             "name": manifest.name(),
             "argosy_version": manifest.argosy_version(),
             "path": path,
         }))?;
     } else {
-        let manifest = local.manifest();
         out.note(&format!(
             "created {} {} at {}",
             manifest.name(),
@@ -57,112 +46,204 @@ pub(super) fn cmd_init(out: &Output, args: &InitArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The checkout store a pull/update/remove/sync operates on: the global
-/// store, or this project's slot (recorded for the catalog on the way in).
-fn store_root(global: bool) -> Result<PathBuf> {
-    if global {
-        argosy::pull::global_argosy_dir()
-    } else {
-        // A project-scoped store creates (or joins) the project's slot:
-        // record its canonical root for the catalog.
-        let cwd = current_dir()?;
-        argosy::pull::record_project_root(&cwd)?;
-        argosy::pull::project_argosy_dir(cwd)
-    }
-}
-
-/// The pin for `name`, or (when none is recorded yet) one built from the
-/// fresh clone: the branch it tracks (read from the clone's own git
-/// config, no second network call) and the commit it landed on.
-fn pin_after_pull(
-    root: &Path,
-    name: &str,
-    url: &str,
-    lock: &argosy::lockfile::Lockfile,
-) -> Result<argosy::lockfile::LockEntry> {
-    let dest = root.join(name);
-    let commit =
-        argosy::pull::checkout_head_commit(&dest).ok_or_else(|| argosy::Error::Validation {
-            reason: format!(
-                "the clone at `{}` carries no readable git commit; \
-                 cannot pin it",
-                dest.display()
-            ),
-        })?;
-    let reference = match lock.entry(name) {
-        Some(entry) => entry.reference.clone(),
-        None => argosy::pull::checkout_remote(&dest)
-            .map(|(_, reference)| reference)
-            .or_else(|| argosy::pull::default_remote_branch(url).ok())
-            .unwrap_or_else(|| "HEAD".to_string()),
+/// `argosy init` with no path: this project's local bundle in the store,
+/// named after the project directory.
+fn init_in_store(out: &Output, args: &InitArgs) -> Result<ExitCode> {
+    let root = current_dir()?;
+    let project = project(out)?;
+    let name = match &args.name {
+        Some(name) => name.clone(),
+        None => root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| argosy::Error::Validation {
+                reason: format!(
+                    "cannot derive a bundle name from `{}` (no final directory component); \
+                     pass `--name`",
+                    root.display()
+                ),
+            })?,
     };
-    Ok(argosy::lockfile::LockEntry {
-        url: url.to_string(),
-        reference,
-        commit,
-        integrity: argosy::pull::integrity_status(&dest).to_string(),
-    })
-}
-
-pub(super) fn cmd_pull(out: &Output, config: &Config, args: &PullArgs) -> Result<ExitCode> {
-    let global = args.global.unwrap_or(config.pull.default_global);
-    let root = store_root(global)?;
-    let mut lock = argosy::lockfile::Lockfile::load(&root)?;
-    // A recorded pin wins: a pinned-but-missing checkout is re-cloned at
-    // the pinned commit; a different URL is refused below.
-    let argosy = if let Some(entry) = lock.entry(&args.name) {
-        ensure_pinned_url(&args.name, &entry.url, &args.url)?;
-        argosy::pull::clone_as_checkout_at(&entry.url, &root, &args.name, &entry.commit)?
-    } else {
-        argosy::pull::clone_as_checkout(&args.url, &root, &args.name)?
-    };
-    let pin = pin_after_pull(&root, &args.name, &args.url, &lock)?;
-    lock.upsert(&args.name, pin);
-    lock.save(&root)?;
-    let dest = root.join(&args.name);
-    let commit = argosy::pull::checkout_head_commit(&dest);
+    let local = StoredArgosy::init(
+        project.store(),
+        project.slug(),
+        &name,
+        args.description.as_deref(),
+    )?;
+    let argosy = local.argosy()?;
+    let manifest = argosy.manifest();
     if out.json {
         out.json(&serde_json::json!({
-            "name": argosy.manifest().name(),
-            "argosy_version": argosy.manifest().argosy_version(),
-            "path": dest,
-            "global": global,
-            "integrity": argosy::pull::integrity_status(&dest),
-            "commit": commit,
+            "name": manifest.name(),
+            "argosy_version": manifest.argosy_version(),
+            "slug": project.slug(),
         }))?;
     } else {
         out.note(&format!(
-            "pulled {} {} into {} (integrity: {}, commit: {})",
-            argosy.manifest().name(),
-            argosy.manifest().argosy_version(),
-            dest.display(),
-            argosy::pull::integrity_status(&dest),
-            commit.as_deref().unwrap_or("unknown"),
+            "created {} {} in the store (project `{}`)",
+            manifest.name(),
+            manifest.argosy_version(),
+            project.slug()
         ));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// Refuses a pull whose URL differs from the pinned one: cloning a pinned
-/// name from elsewhere would launder content past the pin.
-fn ensure_pinned_url(name: &str, pinned: &str, requested: &str) -> Result<()> {
-    if pinned == requested {
-        return Ok(());
+/// What opening a project brought over from before the store, said once on
+/// stderr: the JSON contract on stdout stays whole.
+fn note_migration(out: &Output, project: &Project) {
+    for note in project.migration().notes() {
+        out.info(&format!("argosy: {note}"));
     }
+}
+
+/// The project at the process working directory, opened against the user's
+/// store. Its first open brings over whatever an earlier argosy installed
+/// there; it fails before anything is listed if that cannot be done.
+fn project(out: &Output) -> Result<Project> {
+    let root = current_dir()?;
+    let project = Project::open(&root)?;
+    note_migration(out, &project);
+    Ok(project)
+}
+
+/// The project and its local bundle, or the instruction to create one.
+fn local(out: &Output) -> Result<(Project, StoredArgosy)> {
+    let project = project(out)?;
+    let local = StoredArgosy::open(project.store(), project.slug())?;
+    Ok((project, local))
+}
+
+/// The store and the scope a pull, update, remove or sync acts on. The
+/// global scope first takes over the checkouts an earlier argosy left
+/// beside it.
+fn scope(out: &Output, global: bool) -> Result<(Store, Scope)> {
+    if !global {
+        let project = project(out)?;
+        return Ok((project.store().clone(), Scope::project(project.slug())));
+    }
+    let state = argosy::pull::state_dir()?;
+    let store = Store::at(&state)?;
+    for note in store.migrate_globals(&state)?.notes() {
+        out.info(&format!("argosy: {note}"));
+    }
+    Ok((store, Scope::Global))
+}
+
+/// What a project's index is built with, from the configuration.
+#[cfg(feature = "default-index")]
+fn settings(config: &Config) -> argosy::store::EngineSettings {
+    argosy::store::EngineSettings {
+        chunk: config.chunk_config(),
+        namespaces: None,
+    }
+}
+
+/// Indexes a project after a pull, an update or a sync changed what it can
+/// see. The caller reports a failure as a warning: the bundle is stored.
+#[cfg(feature = "default-index")]
+fn build(store: &Store, slug: &str, config: &Config) -> Result<EnsureReport> {
+    let mut engine = argosy::store::ProjectEngine::open(
+        store,
+        slug,
+        runtime_provider(config)?,
+        settings(config),
+    )?;
+    engine.ensure_indexed(|_| {})
+}
+
+#[cfg(not(feature = "default-index"))]
+fn build(_store: &Store, _slug: &str, _config: &Config) -> Result<EnsureReport> {
     Err(argosy::Error::Validation {
-        reason: format!(
-            "checkout `{name}` is pinned to `{pinned}`; refusing to pull it from \
-             `{requested}` — remove it first (`argosy remove {name}`) if the pin \
-             is really meant to change"
-        ),
+        reason: "this `argosy` binary was built without the `default-index` feature".to_string(),
     })
+}
+
+/// The specs still in use, so a `remove` cleaning up storage keeps every
+/// segment a session could load: the two the configuration builds.
+#[cfg(feature = "default-index")]
+fn wanted_specs(config: &Config) -> Result<std::collections::HashSet<argosy::store::Digest>> {
+    use argosy::index::LEXICAL_ONLY_MODEL_ID;
+    use argosy::store::specs;
+    use std::collections::HashSet;
+
+    let model = match config.index.search_mode {
+        argosy::config::SearchModeConfig::Hybrid => provider_spec(config)?.model_id(),
+        argosy::config::SearchModeConfig::Lexical => LEXICAL_ONLY_MODEL_ID.to_string(),
+    };
+    let (vectors, lexical) = specs(&model, &config.chunk_config());
+    Ok(HashSet::from([vectors.id(), lexical.id()]))
+}
+
+#[cfg(not(feature = "default-index"))]
+fn wanted_specs(config: &Config) -> Result<std::collections::HashSet<argosy::store::Digest>> {
+    // No model here to name the vectors spec; the lexical one is known.
+    Ok(std::collections::HashSet::from([argosy::store::specs(
+        "",
+        &config.chunk_config(),
+    )
+    .1
+    .id()]))
+}
+
+pub(super) fn cmd_pull(out: &Output, config: &Config, args: &PullArgs) -> Result<ExitCode> {
+    let global = args.global.unwrap_or(config.pull.default_global);
+    let (store, scope) = scope(out, global)?;
+    let pulled =
+        argosy::store::imports::pull(&store, &scope, &args.name, &args.url, |store, slug| {
+            build(store, slug, config)
+        })?;
+    for warning in &pulled.warnings {
+        out.warn(warning);
+    }
+    if out.json {
+        out.json(&serde_json::json!({
+            "name": pulled.name,
+            "argosy_version": pulled.argosy_version,
+            "import": args.name,
+            "pack": pulled.pack,
+            "commit": pulled.pin.commit,
+            "reference": pulled.pin.reference,
+            "url": pulled.pin.url,
+            "integrity": pulled.pin.integrity.to_string(),
+            "global": global,
+            "change": match pulled.change {
+                Change::Added => "added",
+                Change::Moved => "moved",
+                Change::Unchanged => "unchanged",
+            },
+            "warnings": pulled.warnings,
+            "index": pulled.index,
+        }))?;
+    } else {
+        out.note(&format!(
+            "pulled {} {} into {} as `{}` (integrity: {}, commit: {})",
+            pulled.name,
+            pulled.argosy_version,
+            in_words(&scope),
+            args.name,
+            pulled.pin.integrity,
+            short(&pulled.pin.commit),
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Where a scope is, for messages.
+fn in_words(scope: &Scope) -> &'static str {
+    match scope {
+        Scope::Global => "the global store",
+        Scope::Project(_) => "this project's imports",
+    }
+}
+
+/// The first 12 hex digits of a commit.
+fn short(commit: &str) -> &str {
+    &commit[..12.min(commit.len())]
 }
 
 /// One line of the change summary shared by update's human and JSON faces.
 fn update_summary_line(plan: &argosy::pull::UpdatePlan) -> String {
-    fn short(commit: &str) -> &str {
-        &commit[..12.min(commit.len())]
-    }
     format!(
         "{}: {} → {} (skill: {}, styleguide: {}, other: {} file{})",
         plan.name,
@@ -192,53 +273,25 @@ fn confirm_pin_move() -> Result<bool> {
 }
 
 pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Result<ExitCode> {
-    let global = args.global.unwrap_or(config.pull.default_global);
-    let root = store_root(global)?;
-    let mut lock = argosy::lockfile::Lockfile::load(&root)?;
-    let checkout = root.join(&args.name);
-    if !checkout.is_dir() {
-        return Err(argosy::Error::Validation {
-            reason: format!(
-                "no checkout `{}` in `{}`; `argosy pull <url> {0}` reproduces its pin, \
-                 or `argosy sync` materializes every pin",
-                args.name,
-                root.display()
-            ),
-        });
-    }
-    // URL and ref: the recorded pin, a `--reference` override, or adoption
-    // from the checkout's own origin remote.
-    let (url, reference) = match (lock.entry(&args.name), args.reference.as_deref()) {
-        (Some(entry), reference) => (
-            entry.url.clone(),
-            reference.unwrap_or(&entry.reference).to_string(),
-        ),
-        (None, reference) => {
-            let (url, tracked) = argosy::pull::checkout_remote(&checkout).ok_or_else(|| {
-                argosy::Error::Validation {
-                    reason: format!(
-                        "no pin recorded for `{}` and its checkout has no origin remote \
-                         to adopt one from; re-pull it with `argosy pull <url> {0}`",
-                        args.name
-                    ),
-                }
-            })?;
-            (url, reference.unwrap_or(&tracked).to_string())
-        }
-    };
+    use argosy::store::imports::PreparedUpdate;
 
-    let prepared = argosy::pull::prepare_update(&root, &args.name, &url, &reference)?;
-    // Owned: `prepared` is consumed by `apply` below, and the plan (diff
-    // included) is printed after that point too.
+    let global = args.global.unwrap_or(config.pull.default_global);
+    let (store, scope) = scope(out, global)?;
+    let prepared = argosy::store::imports::prepare_update(
+        &store,
+        &scope,
+        &args.name,
+        args.reference.as_deref(),
+    )?;
     let plan = match &prepared {
-        argosy::pull::PreparedUpdate::UpToDate(plan) => plan.clone(),
-        argosy::pull::PreparedUpdate::Ready(update) => update.plan().clone(),
+        PreparedUpdate::UpToDate { plan, .. } => plan.clone(),
+        PreparedUpdate::Ready(update) => update.plan().clone(),
     };
 
     // One JSON document per run: the plan when nothing is applied, the
     // result otherwise. Human mode shows the diff up front.
-    let json_plan = |applied: bool| {
-        serde_json::json!({
+    let json_plan = |applied: bool, extra: serde_json::Value| {
+        let mut document = serde_json::json!({
             "name": plan.name,
             "url": plan.url,
             "reference": plan.reference,
@@ -252,7 +305,13 @@ pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Re
                 "other": plan.counts.other,
             },
             "review_diff": plan.review_diff,
-        })
+        });
+        if let (serde_json::Value::Object(document), serde_json::Value::Object(extra)) =
+            (&mut document, extra)
+        {
+            document.extend(extra);
+        }
+        document
     };
 
     if !out.json {
@@ -260,7 +319,7 @@ pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Re
             out.note(&format!(
                 "`{}` is already at {} (`{}` unchanged)",
                 plan.name,
-                &plan.to_commit[..12.min(plan.to_commit.len())],
+                short(&plan.to_commit),
                 plan.reference
             ));
         } else {
@@ -272,39 +331,47 @@ pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Re
         }
     }
 
-    // An up-to-date checkout reconciles its pin: a recorded pin that
-    // disagrees (a crash between apply and lock save, an adopted older
-    // pin, a manual checkout) is rewritten, so `sync`'s drift hint and
-    // `update` itself always converge.
-    if plan.up_to_date {
-        let correct = argosy::lockfile::LockEntry {
-            url: plan.url.clone(),
-            reference: plan.reference.clone(),
-            commit: plan.to_commit.clone(),
-            integrity: argosy::pull::integrity_status(&checkout).to_string(),
-        };
-        if lock.entry(&args.name) != Some(&correct) {
-            lock.upsert(&args.name, correct);
-            lock.save(&root)?;
-            out.note(&format!("reconciled the pin for `{}`", args.name));
+    // An up-to-date import reconciles `argosy.lock`: one that lags behind
+    // the manifest (a crash between the two writes, a hand edit) is written
+    // back from it, so `sync` and `update` always converge.
+    match prepared {
+        PreparedUpdate::UpToDate {
+            lockfile_rewritten, ..
+        } => {
+            if lockfile_rewritten {
+                out.note(&format!(
+                    "reconciled the pin for `{}` in `argosy.lock`",
+                    args.name
+                ));
+            }
+            if out.json {
+                out.json(&json_plan(false, serde_json::json!({})))?;
+            }
+            Ok(ExitCode::SUCCESS)
         }
-        if out.json {
-            out.json(&json_plan(false))?;
-        }
-        return Ok(ExitCode::SUCCESS);
+        PreparedUpdate::Ready(_) => update_apply(out, config, args, prepared, json_plan),
     }
+}
 
+/// The applying half of `argosy update`, once there is a candidate.
+fn update_apply(
+    out: &Output,
+    config: &Config,
+    args: &UpdateArgs,
+    prepared: argosy::store::imports::PreparedUpdate,
+    json_plan: impl Fn(bool, serde_json::Value) -> serde_json::Value,
+) -> Result<ExitCode> {
+    let argosy::store::imports::PreparedUpdate::Ready(update) = prepared else {
+        unreachable!("an up-to-date plan returned before this")
+    };
     if args.dry_run {
         out.note("dry run: the pin was not moved");
         if out.json {
-            out.json(&json_plan(false))?;
+            out.json(&json_plan(false, serde_json::json!({})))?;
         }
         return Ok(ExitCode::SUCCESS);
     }
 
-    let argosy::pull::PreparedUpdate::Ready(update) = prepared else {
-        unreachable!("an up-to-date plan returned above")
-    };
     if !args.yes {
         if !std::io::stdin().is_terminal() {
             return Err(argosy::Error::Validation {
@@ -321,24 +388,20 @@ pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Re
         }
     }
 
-    let applied = update.apply()?;
-    lock.upsert(
-        &args.name,
-        argosy::lockfile::LockEntry {
-            url: applied.url.clone(),
-            reference: applied.reference.clone(),
-            commit: applied.to_commit.clone(),
-            integrity: argosy::pull::integrity_status(&root.join(&args.name)).to_string(),
-        },
-    );
-    lock.save(&root)?;
+    let applied = update.apply(|store, slug| build(store, slug, config))?;
+    for warning in &applied.warnings {
+        out.warn(warning);
+    }
     if out.json {
-        out.json(&json_plan(true))?;
+        out.json(&json_plan(
+            true,
+            serde_json::json!({ "pack": applied.pack, "warnings": applied.warnings, "index": applied.index }),
+        ))?;
     } else {
         out.note(&format!(
             "moved the pin: {} now at {}",
-            applied.name,
-            &applied.to_commit[..12.min(applied.to_commit.len())]
+            applied.plan.name,
+            short(&applied.plan.to_commit)
         ));
     }
     Ok(ExitCode::SUCCESS)
@@ -346,145 +409,63 @@ pub(super) fn cmd_update(out: &Output, config: &Config, args: &UpdateArgs) -> Re
 
 pub(super) fn cmd_remove(out: &Output, config: &Config, args: &RemoveArgs) -> Result<ExitCode> {
     let global = args.global.unwrap_or(config.pull.default_global);
-    let root = store_root(global)?;
-    let removed = argosy::pull::remove_checkout(&root, &args.name)?;
-    let mut lock = argosy::lockfile::Lockfile::load(&root)?;
-    let pin = lock.remove(&args.name);
-    if pin.is_some() {
-        lock.save(&root)?;
+    let (store, scope) = scope(out, global)?;
+    let removed =
+        argosy::store::imports::remove(&store, &scope, &args.name, &wanted_specs(config)?)?;
+    for warning in &removed.warnings {
+        out.warn(warning);
     }
     if out.json {
         out.json(&serde_json::json!({
-            "removed": removed,
-            "pin_dropped": pin.is_some(),
+            "removed": args.name,
+            "global": global,
+            "commit": removed.pin.commit,
+            "pack": removed.pack,
+            "freed": removed.freed,
+            "warnings": removed.warnings,
         }))?;
     } else {
         out.note(&format!(
-            "removed {} (pin {})",
-            removed.display(),
-            if pin.is_some() {
-                "dropped"
-            } else {
-                "was never recorded"
-            }
+            "removed `{}` from {} (was at {}; {} file(s) freed)",
+            args.name,
+            in_words(&scope),
+            short(&removed.pin.commit),
+            removed.freed
         ));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// One sync result line: which checkouts appeared, verified which pins,
-/// which drifted, and which could not be reproduced.
-struct SyncOutcome {
-    name: String,
-    status: &'static str,
-    detail: Option<String>,
-}
-
 pub(super) fn cmd_sync(out: &Output, config: &Config, args: &SyncArgs) -> Result<ExitCode> {
     let global = args.global.unwrap_or(config.pull.default_global);
-    let root = store_root(global)?;
-    let mut lock = argosy::lockfile::Lockfile::load(&root)?;
-    if let Some(from) = &args.from {
-        let adopted = argosy::lockfile::Lockfile::load_from(from)?;
-        if adopted.entries().is_empty() {
-            return Err(argosy::Error::Validation {
-                reason: format!("`{}` holds no pins; nothing to adopt", from.display()),
-            });
-        }
-        for (name, entry) in adopted.entries() {
-            lock.upsert(name.clone(), entry.clone());
-        }
-        lock.save(&root)?;
+    let (store, scope) = scope(out, global)?;
+    let report =
+        argosy::store::imports::sync(&store, &scope, args.from.as_deref(), |store, slug| {
+            build(store, slug, config)
+        })?;
+    if report.adopted > 0 {
         out.note(&format!(
-            "adopted {} pin{} from {}",
-            adopted.entries().len(),
-            if adopted.entries().len() == 1 {
-                ""
-            } else {
-                "s"
-            },
-            from.display()
+            "adopted {} pin(s) from the carried lockfile",
+            report.adopted
         ));
     }
-    if lock.is_empty() {
-        out.note("no pins recorded; `argosy pull` an import first");
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let mut outcomes: Vec<SyncOutcome> = Vec::new();
-    for (name, entry) in lock.entries() {
-        let dest = root.join(name);
-        if !dest.exists() {
-            match argosy::pull::clone_as_checkout_at(&entry.url, &root, name, &entry.commit) {
-                Ok(argosy) => outcomes.push(SyncOutcome {
-                    name: name.clone(),
-                    status: "pulled",
-                    detail: Some(format!(
-                        "{} at {}",
-                        argosy.manifest().name(),
-                        &entry.commit[..12.min(entry.commit.len())]
-                    )),
-                }),
-                Err(error) => outcomes.push(SyncOutcome {
-                    name: name.clone(),
-                    status: "failed",
-                    detail: Some(format!("{error:#}")),
-                }),
-            }
-        } else {
-            match argosy::pull::checkout_head_commit(&dest) {
-                Some(head) if head == entry.commit => {
-                    // HEAD equality alone says nothing about the worktree;
-                    // the serving path re-verifies on every open, so sync
-                    // does too.
-                    match argosy::pull::verify_import_integrity(&dest) {
-                        Ok(()) => outcomes.push(SyncOutcome {
-                            name: name.clone(),
-                            status: "at pin",
-                            detail: None,
-                        }),
-                        Err(reason) => outcomes.push(SyncOutcome {
-                            name: name.clone(),
-                            status: "integrity failed",
-                            detail: Some(reason),
-                        }),
-                    }
-                }
-                head => outcomes.push(SyncOutcome {
-                    name: name.clone(),
-                    status: "drifted",
-                    detail: Some(format!(
-                        "at {} but pinned {}; run `argosy update {name}` to review \
-                         and move the pin, or `argosy remove {name}`",
-                        head.as_deref().unwrap_or("no commit"),
-                        &entry.commit[..12.min(entry.commit.len())],
-                    )),
-                }),
-            }
-        }
-    }
-
-    // "integrity failed" is a failure for the exit code, with its own line.
-    let count = |status: &str| outcomes.iter().filter(|o| o.status == status).count();
-    let failed = outcomes
-        .iter()
-        .filter(|o| o.status == "failed" || o.status == "integrity failed")
-        .count();
-    let (pulled, at_pin, drifted) = (count("pulled"), count("at pin"), count("drifted"));
     if out.json {
         out.json(&serde_json::json!({
-            "results": outcomes.iter().map(|o| serde_json::json!({
-                "name": o.name,
-                "status": o.status,
-                "detail": o.detail,
-            })).collect::<Vec<_>>(),
-            "pulled": pulled,
-            "at_pin": at_pin,
-            "drifted": drifted,
-            "failed": failed,
+            "results": report.outcomes,
+            "adopted": report.adopted,
+            "lockfile_rewritten": report.lockfile_rewritten,
+            "pulled": count(&report.outcomes, SyncStatus::Pulled),
+            "at_pin": count(&report.outcomes, SyncStatus::AtPin),
+            "drifted": count(&report.outcomes, SyncStatus::Drifted),
+            "failed": report.outcomes.iter().filter(|o| o.status.is_failure()).count(),
+            "warnings": report.warnings,
+            "index": report.index,
         }))?;
     } else {
-        for outcome in &outcomes {
+        if report.outcomes.is_empty() {
+            out.note("no pins recorded; `argosy pull` an import first");
+        }
+        for outcome in &report.outcomes {
             out.note(&format!(
                 "{:<17} {}{}",
                 outcome.status,
@@ -496,38 +477,111 @@ pub(super) fn cmd_sync(out: &Output, config: &Config, args: &SyncArgs) -> Result
                     .unwrap_or_default()
             ));
         }
+        let (pulled, at_pin, drifted) = (
+            count(&report.outcomes, SyncStatus::Pulled),
+            count(&report.outcomes, SyncStatus::AtPin),
+            count(&report.outcomes, SyncStatus::Drifted),
+        );
+        let failed = report
+            .outcomes
+            .iter()
+            .filter(|o| o.status.is_failure())
+            .count();
         out.note(&format!(
             "sync: {pulled} pulled, {at_pin} at pin, {drifted} drifted, {failed} failed"
         ));
     }
-    Ok(if failed == 0 {
+    for warning in &report.warnings {
+        out.warn(warning);
+    }
+    Ok(if report.outcomes.iter().any(|o| o.status.is_failure()) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn count(outcomes: &[argosy::store::imports::SyncOutcome], status: SyncStatus) -> usize {
+    outcomes.iter().filter(|o| o.status == status).count()
+}
+
+pub(super) fn cmd_validate(out: &Output, args: &ValidateArgs) -> Result<ExitCode> {
+    // A directory is validated as it stands, however broken. The project's
+    // stored bundle has to open first: when it does not, the error names the
+    // store and what to do.
+    let (report, name_version) = match &args.path {
+        Some(path) => {
+            let report = match args.namespace {
+                None => Argosy::validate(path),
+                // The skill and styleguide scopes need an open bundle; the
+                // document and memory scopes filter the unscoped report, so a
+                // directory that will not open still reports its findings.
+                Some(ns @ (Ns::Document | Ns::Memory)) => {
+                    scoped(ns, None, || Argosy::validate(path))
+                }
+                Some(ns) => scoped(ns, Some(&Argosy::open(path)?), || Argosy::validate(path)),
+            };
+            (report, Argosy::open(path).ok().as_ref().map(named))
+        }
+        None => {
+            let (_, local) = local(out)?;
+            let argosy = local.argosy()?;
+            let report = match args.namespace {
+                None => argosy.validate_opened(),
+                Some(ns) => scoped(ns, Some(&argosy), || argosy.validate_opened()),
+            };
+            (report, Some(named(&argosy)))
+        }
+    };
+
+    let conformant = report.is_conformant();
+    if out.json {
+        out.json(&report)?;
+    } else if !conformant {
+        print!("{report}");
+    } else if let Some((name, version)) = name_version {
+        out.note(&format!("OK: {name} {version}"));
+    } else {
+        out.note("OK");
+    }
+    Ok(if conformant {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
 }
 
-pub(super) fn cmd_validate(out: &Output, args: &ValidateArgs) -> Result<ExitCode> {
-    let report = match args.namespace {
-        None => Argosy::validate(&args.path),
-        Some(Ns::Skill) => {
-            // Scoped validation needs an open argosy: a path that cannot
-            // open fails here (the unscoped validator accepts broken
-            // fixtures).
-            let argosy = Argosy::open(&args.path)?;
-            ValidationReport::from_findings(argosy.validate_skills())
-        }
-        Some(Ns::Styleguide) => {
-            let argosy = Argosy::open(&args.path)?;
-            ValidationReport::from_findings(argosy.validate_styleguide())
-        }
-        Some(ns @ (Ns::Document | Ns::Memory)) => {
-            let full = Argosy::validate(&args.path);
+/// An opened bundle's name and version, for the `OK` line.
+fn named(argosy: &Argosy) -> (String, String) {
+    (
+        argosy.manifest().name().to_string(),
+        argosy.manifest().argosy_version().to_string(),
+    )
+}
+
+/// One namespace's checks. The skill and styleguide scopes need the open
+/// bundle; the document and memory scopes filter `whole`, the unscoped
+/// report: bundle-level findings (no path) always survive the filter, so a
+/// bundle with no `argosy.md` never validates "OK" under any scope.
+fn scoped(
+    ns: Ns,
+    argosy: Option<&Argosy>,
+    whole: impl FnOnce() -> ValidationReport,
+) -> ValidationReport {
+    match ns {
+        Ns::Skill => ValidationReport::from_findings(
+            argosy
+                .expect("the skill scope opens the bundle")
+                .validate_skills(),
+        ),
+        Ns::Styleguide => ValidationReport::from_findings(
+            argosy
+                .expect("the styleguide scope opens the bundle")
+                .validate_styleguide(),
+        ),
+        ns @ (Ns::Document | Ns::Memory) => {
             let dir = Namespace::from(ns).as_dir_name().to_string();
-            // Bundle-level findings (no path) always survive the namespace
-            // filter: a bundle with no `argosy.md` must never validate "OK"
-            // under any scope.
-            let findings = full
+            let findings = whole()
                 .findings()
                 .iter()
                 .filter(|f| {
@@ -539,37 +593,22 @@ pub(super) fn cmd_validate(out: &Output, args: &ValidateArgs) -> Result<ExitCode
                 .collect();
             ValidationReport::from_findings(findings)
         }
-    };
-
-    let conformant = report.is_conformant();
-    if out.json {
-        out.json(&report)?;
-    } else if !conformant {
-        print!("{report}");
-    } else {
-        // Conformant bundles always open; fall back to a bare OK should open ever disagree.
-        match Argosy::open(&args.path) {
-            Ok(argosy) => {
-                let manifest = argosy.manifest();
-                out.note(&format!(
-                    "OK: {} {}",
-                    manifest.name(),
-                    manifest.argosy_version()
-                ));
-            }
-            Err(_) => out.note("OK"),
-        }
     }
-    Ok(if conformant {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
 }
 
 pub(super) fn cmd_package(out: &Output, config: &Config, args: &PackageArgs) -> Result<ExitCode> {
-    // Gate packaging on validation: a broken bundle fails with its validation errors on stderr.
-    let report = Argosy::validate(&args.source);
+    let source = match args.targets.as_slice() {
+        [dest] => Source::Stored(dest),
+        [source, dest] => Source::Directory(source, dest),
+        _ => unreachable!("clap takes one or two paths"),
+    };
+    let dest = source.dest();
+    // Gate packaging on validation: a broken bundle fails with its validation
+    // errors on stderr.
+    let report = match &source {
+        Source::Directory(path, _) => Argosy::validate(path),
+        Source::Stored(_) => local(out)?.1.argosy()?.validate_opened(),
+    };
     if !report.is_conformant() {
         if out.json {
             out.json(&report)?;
@@ -578,15 +617,25 @@ pub(super) fn cmd_package(out: &Output, config: &Config, args: &PackageArgs) -> 
         }
         return Ok(ExitCode::FAILURE);
     }
-    let source = Argosy::open(&args.source)?;
+    let argosy = match &source {
+        Source::Directory(path, _) => Argosy::open(path)?,
+        Source::Stored(_) => local(out)?.1.argosy()?,
+    };
+    let include_index = args.include_index.unwrap_or(config.package.include_index);
+    if include_index {
+        out.warn(
+            "`--include-index` has no effect any more: the index is kept in the store, outside \
+             the bundle",
+        );
+    }
     let options = PackageOptions {
-        include_index: args.include_index.unwrap_or(config.package.include_index),
+        include_index,
         format: args
             .format
             .unwrap_or_else(|| Format::from(config.package.format))
             .into(),
     };
-    let report: PackageReport = argosy::package::package(&source, &args.dest, &options)?;
+    let report: PackageReport = argosy::package::package(&argosy, dest, &options)?;
     if out.json {
         out.json(&report)?;
     } else {
@@ -601,32 +650,47 @@ pub(super) fn cmd_package(out: &Output, config: &Config, args: &PackageArgs) -> 
     Ok(ExitCode::SUCCESS)
 }
 
-// `config` only feeds the post-import index reconcile.
+/// Where `argosy package` reads its bundle from.
+enum Source<'a> {
+    /// This project's local bundle in the store; the path is the destination.
+    Stored(&'a Path),
+    /// An authored bundle in a directory, then the destination.
+    Directory(&'a Path, &'a Path),
+}
+
+impl Source<'_> {
+    /// Where the artifact goes.
+    fn dest(&self) -> &Path {
+        match self {
+            Self::Stored(dest) | Self::Directory(_, dest) => dest,
+        }
+    }
+}
+
+// `config` only feeds the index a write brings up to date.
 #[cfg_attr(not(feature = "default-index"), allow(unused_variables))]
 pub(super) fn cmd_convert(out: &Output, config: &Config, args: &ConvertArgs) -> Result<ExitCode> {
     match &args.format {
         ConvertFormat::Styleguide(imp) => {
-            // A missing implicit target is a setup problem worth naming, not a bare I/O error.
-            let argosy_path = match &imp.argosy_path {
-                Some(path) => path.clone(),
+            // An explicit directory is an authored bundle; without one the
+            // rules go to this project's local bundle in the store, which
+            // has to exist.
+            let (report, project) = match &imp.argosy_path {
+                Some(path) => {
+                    let local = LocalArgosy::open(path)?;
+                    (
+                        argosy::package::import_styleguide_yaml(&local, &imp.yaml_dir)?,
+                        None,
+                    )
+                }
                 None => {
-                    let path = argosy::pull::project_argosy_dir(current_dir()?)?
-                        .join(argosy::pull::LOCAL_ARGOSY_NAME);
-                    if !path.join("argosy.md").is_file() {
-                        return Err(argosy::error::Error::Validation {
-                            reason: format!(
-                                "no local `default` argosy for this project at {} — run \
-                                 `argosy init` in the project root",
-                                path.display()
-                            ),
-                        });
-                    }
-                    path
+                    let (project, local) = local(out)?;
+                    (
+                        argosy::package::import_styleguide_yaml_stored(&local, &imp.yaml_dir)?,
+                        Some(project),
+                    )
                 }
             };
-            let local = LocalArgosy::open(&argosy_path)?;
-            let report: ImportReport =
-                argosy::package::import_styleguide_yaml(&local, &imp.yaml_dir)?;
             // An existing directory with no YAML files is almost always a
             // wrong path spelling; warn rather than a silent "written: 0".
             if report.yaml_files_seen == 0 && report.findings.is_empty() {
@@ -654,19 +718,19 @@ pub(super) fn cmd_convert(out: &Output, config: &Config, args: &ConvertArgs) -> 
                 }
             }
             // Without this, imported rules stay invisible to search until
-            // a manual `index build` or the next MCP start; a failed
-            // reconcile degrades retrieval without undoing the import.
-            if report.written > 0 && report.findings.is_empty() {
+            // the next MCP session or `argosy index build`; a failed build
+            // degrades retrieval without undoing the import.
+            if report.written > 0
+                && report.findings.is_empty()
+                && let Some(project) = &project
+            {
                 #[cfg(feature = "default-index")]
-                match reconcile_index_after_import(config) {
-                    Ok(Some(reconciled)) => out.note(&format!(
-                        "index reconciled: {} upserted, {} removed, {} unchanged",
-                        reconciled.upserted, reconciled.removed, reconciled.unchanged
-                    )),
-                    Ok(None) => {}
-                    Err(e) => out.warn(&format!(
-                        "index reconcile failed ({e:#}) — run `argosy index build` to update it"
-                    )),
+                if let Some(reconciled) = index_if_built(out, config, project) {
+                    out.note(&format!(
+                        "index: {} bundle(s) built, {} already current",
+                        reconciled.built.len(),
+                        reconciled.unchanged
+                    ));
                 }
             }
             Ok(if report.findings.is_empty() {
@@ -678,8 +742,208 @@ pub(super) fn cmd_convert(out: &Output, config: &Config, args: &ConvertArgs) -> 
     }
 }
 
-/// Builds and prints (or writes) the global catalog; the scan is
-/// read-only and only `--write` touches disk (the catalog file).
+/// Loads a bundle directory's files into this project's local bundle.
+pub(super) fn cmd_import(out: &Output, config: &Config, args: &ImportArgs) -> Result<ExitCode> {
+    let (project, local) = local(out)?;
+    let name = local.name()?;
+    let report = local.import(&args.dir, args.overwrite)?;
+    let indexed = index_if_built(out, config, &project);
+    if out.json {
+        out.json(&serde_json::json!({
+            "name": name,
+            "added": report.added,
+            "unchanged": report.unchanged,
+            "replaced": report.replaced,
+            "indexed": indexed.is_some(),
+        }))?;
+    } else {
+        out.note(&format!(
+            "imported into {name}: {} added, {} unchanged, {} replaced",
+            report.added.len(),
+            report.unchanged,
+            report.replaced.len()
+        ));
+        out.note(&match indexed {
+            Some(_) => "index brought up to date".to_string(),
+            None => "not indexed yet — `argosy index build` does that".to_string(),
+        });
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Brings a project's index in line after `import` or `convert` wrote to
+/// its local bundle, when the project already has one. Neither command
+/// forces a model download where no index exists yet: a session indexes at
+/// open, and `argosy index build` says so.
+///
+/// The write is committed before this runs, so nothing here fails the
+/// command: a build that cannot run is a warning.
+#[cfg(feature = "default-index")]
+fn index_if_built(out: &Output, config: &Config, project: &Project) -> Option<EnsureReport> {
+    if !project.store().has_index(project.slug()) {
+        return None;
+    }
+    let warn = |out: &Output, error: &argosy::Error| -> Option<EnsureReport> {
+        out.warn(&format!(
+            "the files are in, but the index was not brought up to date ({error:#}); `argosy \
+             index build` says why"
+        ));
+        None
+    };
+    let provider = match runtime_provider(config) {
+        Ok(provider) => provider,
+        Err(error) => return warn(out, &error),
+    };
+    note_model_load(out, &provider);
+    let indexed = argosy::store::ProjectEngine::open(
+        project.store(),
+        project.slug(),
+        provider,
+        settings(config),
+    )
+    .and_then(|mut engine| engine.ensure_indexed(|_| {}));
+    match indexed {
+        Ok(report) => {
+            for error in &report.errors {
+                out.warn(&format!(
+                    "`{}` could not be indexed: {}",
+                    error.bundle, error.reason
+                ));
+            }
+            Some(report)
+        }
+        Err(error) => warn(out, &error),
+    }
+}
+
+#[cfg(not(feature = "default-index"))]
+fn index_if_built(_out: &Output, _config: &Config, _project: &Project) -> Option<EnsureReport> {
+    None
+}
+
+/// Writes an installed bundle out as files.
+pub(super) fn cmd_export(out: &Output, args: &ExportArgs) -> Result<ExitCode> {
+    let project = project(out)?;
+    let version = args
+        .version
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| argosy::Error::Validation {
+            reason: format!(
+                "--version must be a digest `argosy history` lists (64 hex digits), got `{}`",
+                args.version.as_deref().unwrap_or_default()
+            ),
+        })?;
+    let exported = project
+        .store()
+        .export(project.slug(), &args.name, version, &args.dest)?;
+    if out.json {
+        out.json(&exported)?;
+    } else {
+        out.note(&format!(
+            "exported {} {} ({} file(s)) to {}",
+            exported.name,
+            exported
+                .argosy_version
+                .as_ref()
+                .map_or("<unreadable manifest>".to_string(), ToString::to_string),
+            exported.files,
+            exported.path.display()
+        ));
+        if exported.origin == argosy::store::Origin::Local
+            && exported.version != current_version(&project)?
+        {
+            out.note("this is a kept older version: import it back with `argosy import --overwrite` to make it current");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The local bundle's current version, when it has one.
+fn current_version(project: &Project) -> Result<argosy::store::Digest> {
+    Ok(project
+        .store()
+        .manifest(&Scope::project(project.slug()))?
+        .local
+        .map_or_else(|| argosy::store::Digest::of(&[]), |local| local.pack))
+}
+
+/// Lists the kept versions of this project's local bundle.
+pub(super) fn cmd_history(out: &Output, _args: &HistoryArgs) -> Result<ExitCode> {
+    let project = project(out)?;
+    let scope = Scope::project(project.slug());
+    let current = project.store().manifest(&scope)?.local;
+    let history = project.store().history(project.slug())?;
+    let name = match &current {
+        Some(_) => StoredArgosy::open(project.store(), project.slug())?.name()?,
+        None => "<no local bundle>".to_string(),
+    };
+    let secs = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    if out.json {
+        out.json(&serde_json::json!({
+            "name": name,
+            "current": current.map(|local| serde_json::json!({
+                "version": local.pack,
+                "since_secs": secs(local.since),
+            })),
+            "versions": history.iter().map(|kept| serde_json::json!({
+                "version": kept.version.pack,
+                "since_secs": secs(kept.version.since),
+                "saved_secs": secs(kept.version.saved),
+                "changed": kept.changed,
+            })).collect::<Vec<_>>(),
+        }))?;
+    } else {
+        out.note(&format!(
+            "{name}: {} kept version(s) before the current one",
+            history.len()
+        ));
+        if let Some(current) = &current {
+            out.note(&format!("  current  {}", current.pack));
+        }
+        for kept in &history {
+            out.note(&format!(
+                "  {}  saved {}  changed: {}",
+                kept.version.pack,
+                ago(kept.version.saved),
+                if kept.changed.is_empty() {
+                    "<none listed>".to_string()
+                } else {
+                    kept.changed.join(", ")
+                }
+            ));
+        }
+        if let Some(kept) = history.first() {
+            out.note(&format!(
+                "export one with `argosy export {name} <dir> --version {}`",
+                kept.version.pack
+            ));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How long ago a time was, in words.
+fn ago(time: SystemTime) -> String {
+    match time.elapsed() {
+        Ok(passed) if passed.as_secs() < 60 => "just now".to_string(),
+        Ok(passed) if passed.as_secs() < 3_600 => {
+            format!("{} minute(s) ago", passed.as_secs() / 60)
+        }
+        Ok(passed) if passed.as_secs() < 86_400 => {
+            format!("{} hour(s) ago", passed.as_secs() / 3_600)
+        }
+        Ok(passed) => format!("{} day(s) ago", passed.as_secs() / 86_400),
+        Err(_) => "in the future".to_string(),
+    }
+}
+
+/// Builds and prints (or writes) the global catalog; a read-only look at
+/// the store's manifests, and only `--write` touches disk (the catalog file).
 pub(super) fn cmd_catalog(out: &Output, config: &Config, args: &CatalogArgs) -> Result<ExitCode> {
     use argosy::catalog::{CatalogOptions, redact_home, render_markdown, write};
 
@@ -705,33 +969,6 @@ pub(super) fn cmd_catalog(out: &Output, config: &Config, args: &CatalogArgs) -> 
         out.note(&format!("wrote catalog to {}", path.display()));
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Reconciles the project's index after `convert styleguide` wrote rules.
-///
-/// `Ok(None)` when no index db exists yet, so the convert never forces a
-/// ~90 MB model download; a later `index build` sees the imported rules.
-#[cfg(feature = "default-index")]
-fn reconcile_index_after_import(config: &Config) -> Result<Option<argosy::index::IndexReport>> {
-    use argosy::context::ProjectContext;
-    use argosy::index::Index;
-    use argosy::index::sqlite::SqliteVecStore;
-
-    let root = current_dir()?;
-    let db = argosy::pull::project_argosy_dir(&root)?.join(config.index_db_name());
-    if !db.is_file() {
-        return Ok(None);
-    }
-    // Announce on stderr so the model-load pause never reads as a hang;
-    // lexical mode loads nothing and says nothing.
-    let provider = runtime_provider(config)?;
-    if provider.loads_model() {
-        eprintln!("argosy: loading embedding model (first run downloads ~90 MB)…");
-    }
-    let context = ProjectContext::open_project(&root)?;
-    let store = SqliteVecStore::open(&db)?;
-    let mut index = Index::new(provider, store).with_chunk_config(config.chunk_config());
-    Ok(Some(index.reconcile(&context)?))
 }
 
 pub(super) fn cmd_agent(out: &Output, args: &AgentArgs) -> Result<ExitCode> {
@@ -810,159 +1047,119 @@ impl Drop for IndexProgress {
 
 #[cfg(feature = "default-index")]
 pub(super) fn cmd_index(out: &Output, config: &Config, args: &IndexArgs) -> Result<ExitCode> {
-    use argosy::context::ProjectContext;
-    use argosy::index::sqlite::SqliteVecStore;
-    use argosy::index::{Index, VectorStore, staleness_report};
+    use argosy::index::Query;
 
-    // Discovery walks the project's argosy store under the user state dir
-    // plus the global store, all keyed by the project root.
-    let root = current_dir()?;
-    let db = argosy::pull::project_argosy_dir(&root)?.join(config.index_db_name());
+    // The project must have a local bundle before any answer makes sense —
+    // otherwise "no index" would mask "not a project".
+    let (project, local) = local(out)?;
+    let name = local.name()?;
+    let provider = runtime_provider(config)?;
+    let mut engine = argosy::store::ProjectEngine::open(
+        project.store(),
+        project.slug(),
+        provider,
+        settings(config),
+    )?;
 
     match &args.verb {
         IndexVerb::Status => {
-            // The path must be a project before any rest answer makes
-            // sense — otherwise "no index" would mask "not a project".
-            let context = ProjectContext::open_project(&root)?;
-            if !db.is_file() {
+            // `status` reads what is on disk and builds nothing.
+            let status = engine.status()?;
+            if !status.any_indexed() {
                 out.note(&format!(
-                    "no index at {} — run `argosy index build`",
-                    db.display()
+                    "no index for `{name}` yet — run `argosy index build`"
                 ));
                 if out.json {
-                    out.json(&serde_json::json!({"index": null, "db": db}))?;
+                    out.json(
+                        &serde_json::json!({ "index": null, "store": project.store().root() }),
+                    )?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            // `status` must work on a read-only index and never write.
-            let store = SqliteVecStore::open_read_only(&db)?;
-            // The model identity the current mode's next build would
-            // record; a mismatch is the usual full-rebuild signal, not a
-            // silent half-mode index.
-            let expected_model = match config.index.search_mode {
-                argosy::config::SearchModeConfig::Hybrid => provider_spec(config)?.model_id(),
-                argosy::config::SearchModeConfig::Lexical => {
-                    argosy::index::LEXICAL_ONLY_MODEL_ID.to_string()
-                }
-            };
-            let stale = staleness_report(&context, &store, &expected_model, config.chunk_config())?;
-
-            // `unit_hashes` yields one key per concept (concepts hold
-            // several passages; `index build`'s report counts those).
-            let mut units: Vec<(&str, &str, usize)> = Vec::new();
-            let hashes = store.unit_hashes()?;
-            for qid in hashes.keys() {
-                let key = (qid.argosy.as_str(), qid.namespace.as_dir_name());
-                match units.iter_mut().find(|(a, n, _)| (*a, *n) == key) {
-                    Some((_, _, count)) => *count += 1,
-                    None => units.push((key.0, key.1, 1)),
-                }
-            }
-            units.sort();
-            let total: usize = units.iter().map(|(_, _, n)| n).sum();
-
             if out.json {
-                let by: Vec<serde_json::Value> = units
-                    .iter()
-                    .map(|(argosy, namespace, count)| {
-                        serde_json::json!({
-                            "argosy": argosy,
-                            "namespace": namespace,
-                            "concepts": count,
-                        })
-                    })
-                    .collect();
                 out.json(&serde_json::json!({
-                    "db": db,
-                    "model_id": store.model_id(),
-                    "expected_model_id": expected_model,
-                    "concepts": total,
-                    "by_argosy_namespace": by,
-                    "staleness": stale,
+                    "store": project.store().root(),
+                    "model_id": status.model_id,
+                    "complete": status.complete,
+                    "bundles": status.bundles,
+                    "excluded": status.excluded,
                 }))?;
             } else {
-                out.note(&format!(
-                    "model: {}",
-                    store.model_id().unwrap_or("<unrecorded>")
-                ));
-                out.note(&format!(
-                    "expected model (current default): {expected_model}"
-                ));
-                out.note(&format!("concepts: {total}"));
-                for (argosy, namespace, count) in &units {
-                    out.note(&format!("  {argosy}/{namespace}: {count}"));
+                out.note(&format!("model: {}", status.model_id));
+                for bundle in &status.bundles {
+                    bundle_line(out, bundle);
                 }
-                if stale.model_mismatch {
-                    out.note("stale: model identity changed — `build` performs a full rebuild");
-                } else if stale.added + stale.changed + stale.removed == 0 {
-                    out.note(&format!(
-                        "stale: up to date ({} unchanged)",
-                        stale.unchanged
+                for excluded in &status.excluded {
+                    out.warn(&format!(
+                        "`{}` is not served: {}",
+                        excluded.name, excluded.reason
                     ));
+                }
+                if status.complete {
+                    out.note("index: complete");
                 } else {
-                    out.note(&format!(
-                        "stale: {} added, {} changed, {} removed ({} unchanged)",
-                        stale.added, stale.changed, stale.removed, stale.unchanged
-                    ));
+                    out.note(
+                        "index: incomplete — `argosy index build` brings every bundle up to date",
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         IndexVerb::Build => {
-            let context = ProjectContext::open_project(&root)?;
-            let store = SqliteVecStore::open(&db)?;
             // Announce the pause on stderr — never stdout, the
             // machine-readable channel — and not in lexical mode.
-            let provider = runtime_provider(config)?;
-            note_model_load(out, &provider);
-            note_remote_backend(out, &provider);
-            let mut index = Index::new(provider, store).with_chunk_config(config.chunk_config());
+            note_model_load(out, &runtime_provider(config)?);
+            note_remote_backend(out, &runtime_provider(config)?);
             let mut progress = IndexProgress::new(out);
-            let report = index
-                .reconcile_with_progress(&context, |done, total| progress.update(done, total))?;
+            let report = engine.ensure_indexed(|step| progress.update(step.done, step.total))?;
             drop(progress);
             if out.json {
                 out.json(&report)?;
             } else {
-                let how = if report.rebuilt { "rebuilt" } else { "updated" };
                 out.note(&format!(
-                    "index {how}: {} concept(s) ({} passage(s)) upserted, {} removed, {} unchanged [{}]",
-                    report.upserted,
-                    report.passages,
-                    report.removed,
+                    "index: {} bundle(s) built, {} already current, {} passage(s) indexed, {} \
+                     text(s) embedded [{}]",
+                    report.built.len(),
                     report.unchanged,
+                    report.passages,
+                    report.embedded,
                     report.model_id
+                ));
+            }
+            // A bundle left without its segment is the build's failure;
+            // one left without vectors is the model's. Both are loud.
+            for error in &report.errors {
+                out.warn(&format!(
+                    "`{}` could not be indexed: {}",
+                    error.bundle, error.reason
+                ));
+            }
+            for left in &report.lexical_only {
+                out.warn(&format!(
+                    "`{left}` is searchable by BM25 only: the embedding model did not index it"
                 ));
             }
             // Invisible-Unicode flags stripped from indexed text — loud by design.
             for warning in &report.warnings {
                 out.warn(warning);
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if report.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         IndexVerb::Query(q) => {
-            let context = ProjectContext::open_project(&root)?;
-            if !db.is_file() {
-                out.note(&format!(
-                    "no index at {} — run `argosy index build`",
-                    db.display()
-                ));
-                if out.json {
-                    out.json(&serde_json::json!({"hits": [], "db": db}))?;
-                }
-                return Ok(ExitCode::SUCCESS);
+            // Read-only: the query text embeds in-process, and nothing is built.
+            if let Some(code) = no_index(out, &mut engine, &name)? {
+                return Ok(code);
             }
-            // Read-only like `status`: the query text embeds in-process, never in the store.
-            let store = SqliteVecStore::open_read_only(&db)?;
-            let provider = runtime_provider(config)?;
-            note_model_load(out, &provider);
-            let index = Index::new(provider, store);
             let query = Query {
                 text: q.text.clone(),
                 k: q.k.unwrap_or(config.index.default_k),
                 filter: build_filter(q),
             };
-            let hits = index.search(&context, &query)?;
+            let hits = engine.search(&query)?;
             if out.json {
                 out.json(&hits)?;
             } else {
@@ -987,26 +1184,13 @@ pub(super) fn cmd_index(out: &Output, config: &Config, args: &IndexArgs) -> Resu
             Ok(ExitCode::SUCCESS)
         }
         IndexVerb::Eval(args) => {
-            let context = ProjectContext::open_project(&root)?;
-            if !db.is_file() {
-                out.note(&format!(
-                    "no index at {} — run `argosy index build`",
-                    db.display()
-                ));
-                if out.json {
-                    out.json(&serde_json::json!({"report": null, "db": db}))?;
-                }
-                return Ok(ExitCode::SUCCESS);
+            // Read-only like `query`: the eval measures the index as it is.
+            if let Some(code) = no_index(out, &mut engine, &name)? {
+                return Ok(code);
             }
-            // Read-only like `query`: the eval measures the built index as-is.
-            let store = SqliteVecStore::open_read_only(&db)?;
-            let provider = runtime_provider(config)?;
-            note_model_load(out, &provider);
-            let index = Index::new(provider, store);
-
             let mut dataset = read_eval_dataset(&args.dataset)?;
             apply_floor_overrides(&mut dataset, args)?;
-            let report = argosy::index::eval::run_eval(&index, &context, &dataset)?;
+            let report = engine.eval(&dataset)?;
 
             if out.json {
                 out.json(&report)?;
@@ -1032,6 +1216,48 @@ pub(super) fn cmd_index(out: &Output, config: &Config, args: &IndexArgs) -> Resu
             }
         }
     }
+}
+
+/// One bundle of `index status`, as a line.
+#[cfg(feature = "default-index")]
+fn bundle_line(out: &Output, bundle: &argosy::store::BundleStatus) {
+    use argosy::store::Origin;
+
+    let origin = match bundle.origin {
+        Origin::Local => "local",
+        Origin::Project => "project import",
+        Origin::Global => "global import",
+    };
+    let state = match bundle.state {
+        IndexState::Vectors => "vectors",
+        IndexState::LexicalOnly => "lexical-only",
+        IndexState::Missing => "not indexed",
+    };
+    out.note(&format!(
+        "  {} ({}): {} concept(s), {} passage(s), {}",
+        bundle.name, origin, bundle.concepts, bundle.passages, state
+    ));
+}
+
+/// Whether a read-only verb has an index to answer from; when not, says so
+/// and returns the code to exit with.
+#[cfg(feature = "default-index")]
+fn no_index(
+    out: &Output,
+    engine: &mut argosy::store::ProjectEngine<impl argosy::index::EmbeddingProvider>,
+    name: &str,
+) -> Result<Option<ExitCode>> {
+    let status = engine.status()?;
+    if status.any_indexed() {
+        return Ok(None);
+    }
+    out.note(&format!(
+        "no index for `{name}` yet — run `argosy index build`"
+    ));
+    if out.json {
+        out.json(&serde_json::json!({ "hits": [], "index": null }))?;
+    }
+    Ok(Some(ExitCode::SUCCESS))
 }
 
 #[cfg(not(feature = "default-index"))]
@@ -1162,11 +1388,9 @@ fn decision_target(decision: &argosy::config::DecisionConfig) -> String {
 pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<ExitCode> {
     use std::sync::Arc;
 
-    use argosy::context::ProjectContext;
     use argosy::error::Error;
-    use argosy::index::Index;
-    use argosy::index::sqlite::SqliteVecStore;
     use argosy::mcp::{ArgosyMcpServer, McpState, ProjectSession, SessionFactory, Toolsets};
+    use argosy::store::{EngineSettings, Project, ProjectEngine};
     use rmcp::ServiceExt;
 
     // Toolset selection: the CLI flag wins over the `mcp.toolsets` config;
@@ -1181,9 +1405,8 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
     };
     eprintln!("argosy mcp: toolsets: {}", toolsets.names().join(", "));
     let default_k = config.index.mcp_default_k;
-    let db_name = config.index_db_name().to_string();
     let spec = provider_spec(config)?;
-    let chunk_config = config.chunk_config();
+    let chunk = config.chunk_config();
     // Search mode is fixed for the process; hybrid loads lazily, lexical never.
     let search_mode = config.index.search_mode;
     // Trust tiers come from local configuration, never a book's self-claim (SEC-2).
@@ -1191,11 +1414,13 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
     // Projects open lazily through this factory (each tool call names its
     // project via `cwd`); stdout is the stdio protocol channel: every
     // diagnostic is stderr.
-    let factory: SessionFactory<RuntimeProvider, SqliteVecStore> = Arc::new(move |root| {
-        let context = ProjectContext::open_project(root)?;
-        let store = SqliteVecStore::open(argosy::pull::project_argosy_dir(root)?.join(&db_name))?;
-        // The lazy provider keeps the open instant: the model loads only
-        // when something actually needs embedding.
+    let factory: SessionFactory<RuntimeProvider> = Arc::new(move |root| {
+        // The first open brings over whatever an earlier argosy installed
+        // in the old layout; what it found is worth a line each.
+        let project = Project::open(root)?;
+        for note in project.migration().notes() {
+            eprintln!("argosy mcp: {}: {note}", root.display());
+        }
         let provider = match search_mode {
             argosy::config::SearchModeConfig::Hybrid => RuntimeProvider::Embedding(Box::new(
                 argosy::index::animist::LazyAnimistProvider::new(spec.clone()),
@@ -1204,25 +1429,44 @@ pub(super) fn cmd_mcp(_out: &Output, config: &Config, args: &McpArgs) -> Result<
                 RuntimeProvider::Lexical(argosy::index::LexicalOnlyProvider)
             }
         };
-        let mut index = Index::new(provider, store).with_chunk_config(chunk_config);
-        // A failed reconcile must not fail the open — it degrades search
-        // quality, never correctness; mutating tools re-attempt on every
-        // write.
-        match index.reconcile(&context) {
-            Ok(report) => eprintln!(
-                "argosy mcp: {}: index reconciled ({} upserted, {} removed, {} unchanged)",
-                root.display(),
-                report.upserted,
-                report.removed,
-                report.unchanged
-            ),
+        let mut engine = ProjectEngine::open(
+            project.store(),
+            project.slug(),
+            provider,
+            EngineSettings {
+                chunk,
+                namespaces: None,
+            },
+        )?;
+        // The session opens on a current index. A build that fails must not
+        // fail the open: the segments on disk still serve, and every write
+        // tries again.
+        match engine.ensure_indexed(|_| {}) {
+            Ok(report) => {
+                let unbuilt = report
+                    .errors
+                    .iter()
+                    .map(|error| error.bundle.clone())
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "argosy mcp: {}: indexed ({} bundle(s) built, {} already current{})",
+                    root.display(),
+                    report.built.len(),
+                    report.unchanged,
+                    if unbuilt.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; not indexed: `{}`", unbuilt.join("`, `"))
+                    }
+                )
+            }
             Err(err) => eprintln!(
-                "argosy mcp: {}: warning: index reconcile failed ({err:#}); serving degraded — \
-                 search may error or miss changes until `argosy index build` succeeds",
+                "argosy mcp: {}: warning: indexing failed ({err:#}); serving the segments on \
+                 disk — `argosy index build` says why",
                 root.display()
             ),
         }
-        Ok(ProjectSession::new(context, index)
+        Ok(ProjectSession::new(engine)?
             .with_default_k(default_k)
             .with_trust_policy(trust.clone()))
     });

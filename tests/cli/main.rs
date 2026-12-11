@@ -14,3 +14,4 @@ mod init_validate;
 mod models;
 mod package;
 mod pull;
+mod store;

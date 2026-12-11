@@ -681,7 +681,7 @@ fn update_previews_the_review_diff_and_moves_the_pin() {
 
     // The ref has not moved again: preparing once more is UpToDate.
     match prepare_update(&store, &scope(), "shared", None).unwrap() {
-        PreparedUpdate::UpToDate(plan) => assert!(plan.up_to_date),
+        PreparedUpdate::UpToDate { plan, .. } => assert!(plan.up_to_date),
         PreparedUpdate::Ready(_) => panic!("no change left to apply"),
     }
 }
@@ -1182,7 +1182,7 @@ fn sync_and_an_up_to_date_update_write_the_lockfile_back_from_the_manifest() {
     // An up-to-date update brings it back in line too.
     lagging.save(&dir).unwrap();
     match prepare_update(&store, &scope(), "shared", None).unwrap() {
-        PreparedUpdate::UpToDate(_) => {}
+        PreparedUpdate::UpToDate { .. } => {}
         PreparedUpdate::Ready(_) => panic!("nothing moved upstream"),
     }
     assert_eq!(project_lockfile(&store).entry("shared"), Some(&expected));
@@ -1596,7 +1596,7 @@ fn update_child() {
         );
         let prepared = match prepare_update(&store, &scope(), "shared", None) {
             Ok(PreparedUpdate::Ready(update)) => Some(update),
-            Ok(PreparedUpdate::UpToDate(_)) => None,
+            Ok(PreparedUpdate::UpToDate { .. }) => None,
             Err(error) if !once && lost_race(&error) => None,
             Err(error) => panic!("{error:#}"),
         };
@@ -1680,7 +1680,7 @@ fn a_kill_at_every_step_leaves_the_old_version_or_the_new_one() {
             PreparedUpdate::Ready(update) => {
                 update.apply(no_build).unwrap();
             }
-            PreparedUpdate::UpToDate(_) => {}
+            PreparedUpdate::UpToDate { .. } => {}
         }
         let to = versions.check(&store).unwrap();
         assert_ne!(to, from, "{step}: the move completes");
@@ -1765,7 +1765,7 @@ fn kills_during_updates_leave_the_old_version_or_the_new_one() {
         PreparedUpdate::Ready(update) => {
             update.apply(build).unwrap();
         }
-        PreparedUpdate::UpToDate(_) => {}
+        PreparedUpdate::UpToDate { .. } => {}
     }
     versions.check(&store).unwrap();
 }

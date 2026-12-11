@@ -178,6 +178,35 @@ pub struct EngineStatus {
     pub excluded: Vec<Excluded>,
 }
 
+/// The two specs an engine for `model_id`, chunking with `chunk`, is built
+/// on: the vectors segment for that model, and the lexical-only segment every
+/// mode reads. Whoever asks for a segment by name, as a cleanup or a catalog
+/// does, derives the same two.
+pub fn specs(model_id: &str, chunk: &ChunkConfig) -> (IndexSpec, IndexSpec) {
+    let chunker = chunk.identity();
+    (
+        IndexSpec {
+            identity: ModelIdentity::simple(model_id),
+            mode: IndexMode::Vectors,
+            chunker: chunker.clone(),
+        },
+        IndexSpec {
+            identity: ModelIdentity::simple(LEXICAL_ONLY_MODEL_ID),
+            mode: IndexMode::LexicalOnly,
+            chunker,
+        },
+    )
+}
+
+impl EngineStatus {
+    /// Whether any bundle has an index segment to answer from.
+    pub fn any_indexed(&self) -> bool {
+        self.bundles
+            .iter()
+            .any(|bundle| bundle.state != IndexState::Missing)
+    }
+}
+
 /// Which bundle a loaded one is: its scope and checkout name.
 type Key = (Origin, Option<String>);
 
@@ -241,17 +270,7 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
     /// ([`ProjectEngine::status`]); duplicate manifest names are an error, as
     /// they are for a `ProjectContext`.
     pub fn open(store: &Store, slug: &str, provider: P, settings: EngineSettings) -> Result<Self> {
-        let chunker = settings.chunk.identity();
-        let vectors = IndexSpec {
-            identity: ModelIdentity::simple(provider.model_id()),
-            mode: IndexMode::Vectors,
-            chunker: chunker.clone(),
-        };
-        let lexical = IndexSpec {
-            identity: ModelIdentity::simple(LEXICAL_ONLY_MODEL_ID),
-            mode: IndexMode::LexicalOnly,
-            chunker,
-        };
+        let (vectors, lexical) = specs(provider.model_id(), &settings.chunk);
         let snapshot = store.snapshot(slug)?;
         let mut engine = Self {
             store: store.clone(),

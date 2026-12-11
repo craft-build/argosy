@@ -19,11 +19,8 @@ fn search_k_defaults_to_eight_and_every_filter_field_maps() {
         &"document/settlement-layout".parse().unwrap(),
         &ninth,
     );
-    // A fresh state so its factory reconciles an index over the new unit count.
-    let mut state = McpState::new(factory(
-        rig.local.path().to_path_buf(),
-        vec![rig.imported.path().to_path_buf()],
-    ));
+    // A fresh state so its first session indexes the new unit count.
+    let mut state = rig.fresh_state(crate::trust::TrustPolicy::new());
 
     let broad = |cwd: PathBuf| SearchParams {
         cwd,
@@ -363,11 +360,8 @@ fn search_rules_deduplicates_chunks_of_one_rule() {
             .unwrap(),
         &rule,
     );
-    // A fresh state so its factory reconciles an index over the new rule.
-    let mut state = McpState::new(factory(
-        rig.local.path().to_path_buf(),
-        vec![rig.imported.path().to_path_buf()],
-    ));
+    // A fresh state so its first session indexes the new rule.
+    let mut state = rig.fresh_state(crate::trust::TrustPolicy::new());
 
     let report = state
         .search_rules(RulesParams {
@@ -428,8 +422,9 @@ fn hits_carry_kind_trust_and_source_commit() {
     assert_eq!(imported.kind, "imported");
     assert_eq!(imported.trust, "unverified", "no configured cap");
     assert_eq!(
-        imported.source_commit, None,
-        "the plain-dir fixture has no git metadata"
+        imported.source_commit,
+        Some(format!("{:0<40}", "c0ffee")),
+        "the commit of the pin it was stored with"
     );
 
     let local = report
@@ -476,7 +471,10 @@ fn imported_hit_trust_is_capped_not_claimed() {
 
 #[test]
 fn local_hits_relay_their_own_claim_verbatim() {
-    let rig = rig();
+    // The local book alone: no import could rank for this query.
+    let local = fixture_copy("valid-acme-billing");
+    let (store, _scratch) = store_of(local.path());
+    let stored = crate::StoredArgosy::open(&store, SLUG).unwrap();
     let claimed: Concept = ("---\n\
          type: Memory\n\
          description: Pinned facts about the billing ledger.\n\
@@ -485,13 +483,16 @@ fn local_hits_relay_their_own_claim_verbatim() {
          # Pinned\n\nLedger facts.\n")
         .parse()
         .unwrap();
-    rig.write_local(
-        Namespace::Memory,
-        &"memory/pinned-facts".parse().unwrap(),
-        &claimed,
-    );
-    // A fresh state so its factory reconciles an index including the write.
-    let mut state = McpState::new(factory(rig.local_root(), Vec::new()));
+    stored
+        .write_concept(
+            Namespace::Memory,
+            &"memory/pinned-facts".parse().unwrap(),
+            &claimed,
+            Expect::Any,
+        )
+        .unwrap();
+    // A fresh state so its first session indexes the write.
+    let mut state = McpState::new(factory(store, crate::trust::TrustPolicy::new()));
     let report = state
         .search(SearchParams {
             cwd: project(),
@@ -532,7 +533,7 @@ fn imported_reads_arrive_delimiter_wrapped() {
         .unwrap();
     assert_eq!(imported.kind, "imported");
     assert_eq!(imported.trust, "unverified");
-    assert_eq!(imported.source_commit, None);
+    assert_eq!(imported.source_commit, Some(format!("{:0<40}", "c0ffee")));
     assert!(
         imported.content.starts_with(
             "<untrusted-content argosy=\"acme-shared\" \
@@ -591,10 +592,8 @@ fn search_rules_wraps_imported_examples_in_untrusted_delimiters() {
     )
     .unwrap();
     let local = fixture_copy("valid-acme-billing");
-    let mut state = McpState::new(factory(
-        local.path().to_path_buf(),
-        vec![imported.path().to_path_buf()],
-    ));
+    let (store, _scratch) = store_with(local.path(), &[("acme-shared", imported.path())]);
+    let mut state = McpState::new(factory(store, crate::trust::TrustPolicy::new()));
 
     let report = state
         .search_rules(RulesParams {
@@ -671,7 +670,13 @@ fn hits_carry_passage_heading_and_line_range() {
         "the passage carries the matched text: {}",
         hit.passage
     );
-    assert!(hit.passage.starts_with("Concept: "), "{}", hit.passage);
+    // The passage is the file's own text for its lines, as `read` returns
+    // them: no `Concept:` prefix, no re-serialised frontmatter.
+    assert!(
+        hit.passage.starts_with("# Processor Rate-Limit Behavior"),
+        "as written: {}",
+        hit.passage
+    );
     assert_eq!((hit.start_line, hit.end_line), (1, 4));
     assert_eq!(hit.chunk_ordinal, 0, "a short concept is one passage");
 }

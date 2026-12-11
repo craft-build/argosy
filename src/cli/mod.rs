@@ -34,6 +34,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init(InitArgs),
+    Import(ImportArgs),
+    Export(ExportArgs),
+    History(HistoryArgs),
     Validate(ValidateArgs),
     Package(PackageArgs),
     Pull(PullArgs),
@@ -75,6 +78,14 @@ impl Output {
         }
     }
 
+    /// A note that belongs beside the JSON contract rather than in it:
+    /// stderr, like a warning, but suppressed by `--quiet`.
+    fn info(&self, line: &str) {
+        if !self.quiet {
+            eprintln!("{line}");
+        }
+    }
+
     /// A safety warning: prints even under `--quiet` and `--json` —
     /// stderr is not part of the JSON contract.
     fn warn(&self, line: &str) {
@@ -101,6 +112,9 @@ impl Output {
 fn cmd_result(out: &Output, config: &Config, command: &Command) -> Result<ExitCode> {
     match command {
         Command::Init(args) => cmd_init(out, args),
+        Command::Import(args) => cmd_import(out, config, args),
+        Command::Export(args) => cmd_export(out, args),
+        Command::History(args) => cmd_history(out, args),
         Command::Validate(args) => cmd_validate(out, args),
         Command::Package(args) => cmd_package(out, config, args),
         Command::Pull(args) => cmd_pull(out, config, args),

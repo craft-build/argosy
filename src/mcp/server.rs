@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::error::Error;
-use crate::index::{EmbeddingProvider, VectorStore};
+use crate::index::EmbeddingProvider;
 
 #[cfg(feature = "code-tools")]
 use crate::codetools::{self, CodeTools};
@@ -40,9 +40,9 @@ const DYNAMIC_RESULT_TTL_MS: u64 = 0;
 /// shared [`Mutex`] because backends are `Send`-but-not-`Sync` while
 /// `ServerHandler` requires `Sync`; serial execution is also what the
 /// mutating tools need over the single WAL database.
-pub struct ArgosyMcpServer<P: EmbeddingProvider, S: VectorStore> {
+pub struct ArgosyMcpServer<P: EmbeddingProvider> {
     /// The handler state, shared across sessions; locked per request.
-    pub state: Arc<Mutex<McpState<P, S>>>,
+    pub state: Arc<Mutex<McpState<P>>>,
     /// Shared code-tool state; its dispatch never takes the `state` lock.
     #[cfg(feature = "code-tools")]
     pub code: Arc<CodeTools>,
@@ -50,7 +50,7 @@ pub struct ArgosyMcpServer<P: EmbeddingProvider, S: VectorStore> {
     pub toolsets: Toolsets,
 }
 
-impl<P: EmbeddingProvider, S: VectorStore> Clone for ArgosyMcpServer<P, S> {
+impl<P: EmbeddingProvider> Clone for ArgosyMcpServer<P> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
@@ -61,10 +61,10 @@ impl<P: EmbeddingProvider, S: VectorStore> Clone for ArgosyMcpServer<P, S> {
     }
 }
 
-impl<P: EmbeddingProvider, S: VectorStore> ArgosyMcpServer<P, S> {
+impl<P: EmbeddingProvider> ArgosyMcpServer<P> {
     /// Wraps multi-project state for serving; code tools anchor to the
     /// process cwd ([`Self::with_code_tools`] overrides).
-    pub fn new(state: McpState<P, S>) -> Self {
+    pub fn new(state: McpState<P>) -> Self {
         // The decision endpoint is shared with the knowledge tools' rerank/ask.
         #[cfg(feature = "code-tools")]
         let code = {
@@ -319,10 +319,9 @@ async fn dispatch_code_tool(
     }
 }
 
-impl<P, S> ServerHandler for ArgosyMcpServer<P, S>
+impl<P> ServerHandler for ArgosyMcpServer<P>
 where
     P: EmbeddingProvider + Send + 'static,
-    S: VectorStore + Send + 'static,
 {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(

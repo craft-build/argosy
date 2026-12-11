@@ -60,23 +60,25 @@ fn read_argosys_resource_lists_local_and_imported() {
 
 #[test]
 fn read_argosys_resource_reports_a_tampered_import_as_excluded() {
-    // Contents tampered after the sidecar was written — the exclusion surfaces in the listing.
+    // A stored import altered after it was stored — the exclusion surfaces in
+    // the listing, and nothing of it is served.
+    use crate::store::Origin;
+    use crate::store::imports::Scope;
+
     let local = fixture_copy("valid-acme-billing");
     let imported = import_fixture();
-    let packaged = tempfile::tempdir().unwrap();
-    let book = packaged.path().join("book");
-    crate::package::package(
-        &crate::bundle::Argosy::open(imported.path()).unwrap(),
-        &book,
-        &crate::package::PackageOptions::default(),
-    )
-    .unwrap();
-    fs::write(book.join("skill/shared-audit.md"), "Injected.\n").unwrap();
-    let mut state = McpState::new(factory_with_trust(
-        local.path().to_path_buf(),
-        vec![book],
-        crate::trust::TrustPolicy::new(),
-    ));
+    let (store, _scratch) = store_with(local.path(), &[("book", imported.path())]);
+    let pack = store.manifest(&Scope::project(SLUG)).unwrap().imports["book"].pack;
+    let path = store
+        .open_pack(SLUG, Origin::Project, pack)
+        .unwrap()
+        .path()
+        .to_path_buf();
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let mut state = McpState::new(factory(store, crate::trust::TrustPolicy::new()));
 
     let body = state.read_resource(ARGOSYS_URI).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&body.text).unwrap();
@@ -85,10 +87,7 @@ fn read_argosys_resource_reports_a_tampered_import_as_excluded() {
     let excluded = parsed["excluded"].as_array().unwrap();
     assert_eq!(excluded[0]["name"], "book");
     assert!(
-        excluded[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("integrity"),
+        excluded[0]["reason"].as_str().unwrap().contains("damaged"),
         "got {parsed}"
     );
 }
@@ -96,8 +95,7 @@ fn read_argosys_resource_reports_a_tampered_import_as_excluded() {
 #[test]
 fn read_argosy_index_reads_the_root_index_md() {
     let mut rig = rig();
-    let local_root = rig.local_root();
-    fs::write(local_root.join("index.md"), "# Index\n\n- memory/gotchas\n").unwrap();
+    rig.put_file("index.md", "# Index\n\n- memory/gotchas\n");
 
     let body = rig
         .state
@@ -134,8 +132,7 @@ fn read_catalog_resource_renders_the_global_catalog_from_the_state_root() {
     let state_root = scratch.path().join("argosy");
     let project_root = scratch.path().join("catalog-proj");
     fs::create_dir_all(&project_root).unwrap();
-    let slot = crate::pull::record_project_root_at(&state_root, &project_root).unwrap();
-    LocalArgosy::init(slot.join("default"), Some("catalog-proj"), None).unwrap();
+    catalog_project(&state_root, &project_root, "catalog-proj");
 
     let mut rig = rig();
     rig.state = rig.state.with_catalog_state_root(&state_root);
@@ -166,8 +163,7 @@ fn read_catalog_resource_with_redaction_override_still_renders() {
     let state_root = scratch.path().join("argosy");
     let project_root = scratch.path().join("redact-proj");
     fs::create_dir_all(&project_root).unwrap();
-    let slot = crate::pull::record_project_root_at(&state_root, &project_root).unwrap();
-    LocalArgosy::init(slot.join("default"), Some("redact-proj"), None).unwrap();
+    catalog_project(&state_root, &project_root, "redact-proj");
 
     let mut rig = rig();
     rig.state = rig
@@ -197,8 +193,7 @@ fn list_resources_advertises_argosys_and_present_indexes() {
     // Neither bundle has a root index.md yet.
     assert!(!uris.iter().any(|u| u.ends_with("/_index")), "got {uris:?}");
 
-    let local_root = rig.local_root();
-    fs::write(local_root.join("index.md"), "# Index\n").unwrap();
+    rig.put_file("index.md", "# Index\n");
     let uris: Vec<String> = rig
         .state
         .list_resources()
@@ -207,4 +202,16 @@ fn list_resources_advertises_argosys_and_present_indexes() {
         .map(|d| d.uri)
         .collect();
     assert!(uris.contains(&"argosy://acme-billing/_index".to_string()));
+}
+
+/// Puts a project with the named, empty local bundle into the store under
+/// `state_root`, its root recorded.
+fn catalog_project(state_root: &Path, project_root: &Path, name: &str) {
+    crate::pull::record_project_root_at(state_root, project_root).unwrap();
+    let store = Store::at(state_root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    crate::local::LocalArgosy::init(dir.path(), Some(name), None).unwrap();
+    store
+        .commit_local_edits(&crate::pull::project_slug(project_root), edits(dir.path()))
+        .unwrap();
 }

@@ -124,27 +124,18 @@ fn ask_fails_open_when_the_endpoint_errors() {
 #[test]
 fn ask_candidates_collapse_passages_to_one_per_concept() {
     // Without collapsing, one long document could fill the list with duplicate options.
-    let rig = rig();
-    let root = rig.local.path().to_path_buf();
+    let mut rig = rig();
     let filler = "quasar telemetry handshake protocol ".repeat(60);
     let long = format!(
         "---\ntype: Note\ndescription: Long protocol note.\n---\n\
          # Protocol\n\n{filler}\n\n## Handshake\n\n{filler}\n\n## Telemetry\n\n{filler}\n"
     );
-    std::fs::write(root.join("document/long-protocol.md"), long).unwrap();
+    rig.put_file("document/long-protocol.md", &long);
 
-    let mut state = McpState::new({
-        let root = root.clone();
-        Arc::new(move |_root| {
-            let context = ProjectContext::open(&root, [])?;
-            let mut index = Index::new(MockEmbedder::new(), MemStore::new());
-            index.reconcile(&context)?;
-            Ok(ProjectSession::new(context, index))
-        })
-    });
-    let report = state
+    let report = rig
+        .state
         .ask(AskParams {
-            cwd: root.clone(),
+            cwd: project(),
             query: "quasar telemetry handshake protocol".to_string(),
             k: Some(8),
         })

@@ -64,7 +64,7 @@ Argosy defines a single, rebuildable, distributable data layer that closes this 
 | Term | Definition |
 |---|---|
 | **Argosy** | This specification. |
-| **An argosy** | A directory tree conformant with this specification: an OKF knowledge bundle (§1.5) organized into namespaces (§3), optionally accompanied by a vector index (§7). The unit of distribution. |
+| **An argosy** | A directory tree conformant with this specification: an OKF knowledge bundle (§1.5) organized into namespaces (§3), optionally accompanied by a vector index (§7). The unit of distribution. An argosy is a directory when it is authored and distributed; a harness **MAY** store an installed one differently, provided it can reproduce the files exactly (§3.4). |
 | **Namespace** | One of the top-level subdivisions of an argosy — `document`, `skill`, or `memory` — each with its own semantics (§5). |
 | **Concept** | A single markdown-plus-frontmatter document, as defined by OKF §4. The unit of knowledge within a namespace. |
 | **Project context** | The scope within which a harness activates one local argosy and any number of imported argosys — typically a single project, but see §3.3. |
@@ -137,6 +137,8 @@ This distinction drives the mutability and precedence rules in §9. It is a rela
 ### 3.4 What an Argosy Is Not
 
 An argosy is not a running process, a network service, or a database with its own query language. It's a directory. A harness can build one, read one, and rebuild its index for one entirely offline, using nothing more than a markdown parser, an embedding model, and somewhere to put vectors.
+
+That is the form an argosy is authored, version-controlled and distributed in. A harness **MAY** keep an installed argosy in another form — packed with other installed argosies, indexed elsewhere — provided it can write the files back out byte for byte on request, so what a person, a git repository or a packaging tool sees is always the directory this specification describes.
 
 ---
 

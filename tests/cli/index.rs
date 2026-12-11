@@ -6,8 +6,6 @@ use tempfile::TempDir;
 
 use predicates::prelude::*;
 
-use argosy::pull;
-
 use super::common::*;
 
 #[test]
@@ -20,9 +18,11 @@ fn index_status_reports_a_missing_index_without_creating_one() {
         .env("XDG_STATE_HOME", &xdg)
         .assert()
         .success()
-        .stdout(predicate::str::contains("no index at"));
-    let store = pull::project_argosy_dir_at(&xdg.join("argosy"), &project);
-    assert!(!store.join("index.db").exists(), "status never writes");
+        .stdout(predicate::str::contains("no index for"));
+    assert!(
+        !store(&xdg).has_index(&slug(&project)),
+        "status never writes"
+    );
     assert!(!project.join(".argosy").exists(), "tree stays argosy-free");
 }
 
@@ -39,7 +39,6 @@ fn index_on_a_project_without_a_local_bundle_points_at_init() {
         .assert()
         .failure()
         .code(1)
-        .stderr(predicate::str::contains("default"))
         .stderr(predicate::str::contains("argosy init"));
 }
 
@@ -52,8 +51,6 @@ fn index_on_a_project_without_a_local_bundle_points_at_init() {
 fn index_build_status_query_round_trip() {
     let scratch = TempDir::new().unwrap();
     let (project, xdg) = fixture_project(&scratch);
-    let state_root = xdg.join("argosy");
-    let store = pull::project_argosy_dir_at(&state_root, &project);
 
     argosy_bin()
         .args(["index", "build"])
@@ -71,8 +68,9 @@ fn index_build_status_query_round_trip() {
         .assert()
         .success()
         .stdout(predicate::str::contains("model: animist/"))
-        .stdout(predicate::str::contains("acme-billing/document: 3"))
-        .stdout(predicate::str::contains("up to date"));
+        .stdout(predicate::str::contains("acme-billing (local): 3"))
+        .stdout(predicate::str::contains("vectors"))
+        .stdout(predicate::str::contains("index: complete"));
 
     argosy_bin()
         .args(["index", "build"])
@@ -81,11 +79,12 @@ fn index_build_status_query_round_trip() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "0 concept(s) (0 passage(s)) upserted, 0 removed",
+            "0 bundle(s) built, 1 already current",
         ));
 
-    // A second checkout joins the index automatically (no --import): rebuilding discovers it.
-    let vendor = store.join("vendor-b");
+    // A second bundle joins the index automatically (no --import): a pull
+    // builds its vectors, and rebuilding discovers it.
+    let vendor = scratch.path().join("vendor-b");
     fs::create_dir_all(vendor.join("document")).unwrap();
     fs::write(
         vendor.join("argosy.md"),
@@ -97,6 +96,13 @@ fn index_build_status_query_round_trip() {
         "---\ntype: Note\ndescription: Vendored spec.\n---\nSpec content.\n",
     )
     .unwrap();
+    git_commit_all(&vendor);
+    argosy_bin()
+        .args(["pull", vendor.to_str().unwrap(), "vendor-b"])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success();
     argosy_bin()
         .args(["index", "build"])
         .current_dir(&project)
@@ -104,7 +110,7 @@ fn index_build_status_query_round_trip() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "1 concept(s) (1 passage(s)) upserted, 0 removed",
+            "1 bundle(s) built, 1 already current",
         ));
     argosy_bin()
         .args(["index", "status"])
@@ -112,7 +118,9 @@ fn index_build_status_query_round_trip() {
         .env("XDG_STATE_HOME", &xdg)
         .assert()
         .success()
-        .stdout(predicate::str::contains("vendor-b/document: 1"));
+        .stdout(predicate::str::contains(
+            "vendor-b (project import): 1 concept(s)",
+        ));
 
     let output = argosy_bin()
         .args(["--json", "index", "query", "caching decisions", "-k", "3"])
@@ -155,7 +163,6 @@ fn lexical_project(scratch: &TempDir) -> (std::path::PathBuf, std::path::PathBuf
 }
 
 /// Writes an eval dataset under `scratch` and returns its path.
-#[cfg(feature = "default-index")]
 fn write_dataset(scratch: &TempDir, name: &str, body: &str) -> std::path::PathBuf {
     let path = scratch.path().join(name);
     fs::write(&path, body).unwrap();
@@ -341,7 +348,24 @@ fn index_eval_without_an_index_points_at_build() {
         .env("XDG_STATE_HOME", &xdg)
         .assert()
         .success()
-        .stdout(predicate::str::contains("no index at"));
+        .stdout(predicate::str::contains("no index for"));
+}
+
+#[test]
+fn index_query_without_an_index_points_at_build() {
+    let scratch = TempDir::new().unwrap();
+    let (project, xdg) = fixture_project(&scratch);
+    let output = argosy_bin()
+        .args(["--json", "index", "query", "anything"])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["hits"], serde_json::json!([]));
+    assert_eq!(document["index"], serde_json::Value::Null);
 }
 
 /// The checked-in dataset must always parse and validate — asserted against a

@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn promote_to_document_returns_source_and_draft_untouched_source() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let before = rig
             .state
             .read_memory(ReadPathParams {
@@ -54,7 +54,7 @@ fn promote_to_document_returns_source_and_draft_untouched_source() {
 
 #[test]
 fn promote_to_styleguide_requires_a_description() {
-    each_rig(|rig| {
+    with_rig(|rig| {
         let err = rig
             .state
             .promote(PromoteParams {

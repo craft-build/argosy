@@ -51,20 +51,68 @@ pub(crate) fn xdg_state_home(scratch: &TempDir) -> PathBuf {
     home
 }
 
-/// A standard-layout project: the `default` bundle (a valid-fixture copy)
-/// lives under the state dir; returns `(project cwd, XDG_STATE_HOME to inject)`.
-#[cfg(feature = "default-index")] // only the gated index tests build projects
+/// A project whose local bundle is a fixture: installed the way a user
+/// would, with `argosy init` then `argosy import --overwrite`. Returns
+/// `(project cwd, XDG_STATE_HOME to inject)`.
 pub(crate) fn fixture_project(scratch: &TempDir) -> (PathBuf, PathBuf) {
     let project = scratch.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let xdg = xdg_state_home(scratch);
-    let local = pull::project_argosy_dir_at(&xdg.join("argosy"), &project).join("default");
-    copy_dir(&fixture("valid-acme-billing"), &local);
-    let cache = local.join(".argosy");
-    if cache.exists() {
-        fs::remove_dir_all(&cache).unwrap();
-    }
+    init_and_import(&project, &xdg, &fixture("valid-acme-billing"));
     (project, xdg)
+}
+
+/// Creates the project's local bundle and loads a bundle directory into it.
+pub(crate) fn init_and_import(project: &Path, xdg: &Path, bundle: &Path) {
+    let bundle = bundle.to_str().unwrap().to_string();
+    argosy_bin()
+        .args(["--json", "init"])
+        .current_dir(project)
+        .env("XDG_STATE_HOME", xdg)
+        .assert()
+        .success();
+    argosy_bin()
+        .args(["import", "--overwrite", &bundle])
+        .current_dir(project)
+        .env("XDG_STATE_HOME", xdg)
+        .assert()
+        .success();
+}
+
+/// The argosy state root: `<XDG_STATE_HOME>/argosy`.
+pub(crate) fn state(xdg: &Path) -> PathBuf {
+    xdg.join("argosy")
+}
+
+/// The slug of the project at `project`, as the store knows it.
+pub(crate) fn slug(project: &Path) -> String {
+    pull::project_slug(project)
+}
+
+/// The store under the test's state root.
+pub(crate) fn store(xdg: &Path) -> argosy::store::Store {
+    argosy::store::Store::at(&state(xdg)).unwrap()
+}
+
+/// The project's directory in the store, where its manifest and its
+/// `argosy.lock` are.
+pub(crate) fn project_dir(xdg: &Path, project: &Path) -> PathBuf {
+    state(xdg)
+        .join("store")
+        .join("projects")
+        .join(slug(project))
+}
+
+/// The path of the pack an import is stored as.
+pub(crate) fn pack_path(xdg: &Path, project: &Path, name: &str) -> PathBuf {
+    let import = store(xdg)
+        .manifest(&argosy::store::imports::Scope::project(slug(project)))
+        .unwrap()
+        .imports[name]
+        .clone();
+    state(xdg)
+        .join("store/shared/packs")
+        .join(format!("{}.pack", import.pack))
 }
 
 /// Initializes `dir` as a git repo with one commit; local clones need no network.

@@ -12,7 +12,7 @@ use snafu::ensure;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
-use crate::bundle::{Argosy, Namespace, Severity};
+use crate::bundle::{Argosy, Manifest, Namespace, Severity};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{
     ConceptExistsSnafu, ConceptNotFoundSnafu, NamespaceContractViolationSnafu,
@@ -20,7 +20,7 @@ use crate::error::{
 };
 use crate::store::{Digest, Expect};
 
-pub use stored::{Deleted, StoredArgosy, Written};
+pub use stored::{Deleted, Imported, StoredArgosy, Written};
 
 /// The requirement ID under which a missing frontmatter `type` is reported when refusing a write.
 fn conformance_requirement(namespace: &Namespace) -> &'static str {
@@ -129,6 +129,40 @@ fn contract_violation(
         }
         _ => None,
     }
+}
+
+/// Refuses a name that cannot appear in an `argosy://` URI.
+pub(crate) fn check_bundle_name(name: &str) -> Result<()> {
+    ensure!(
+        crate::bundle::is_safe_bundle_name(name),
+        ValidationSnafu {
+            reason: format!(
+                "invalid bundle name `{name}`: only [A-Za-z0-9._-] are allowed (the name appears \
+                 in `argosy://` URIs)"
+            )
+        }
+    );
+    Ok(())
+}
+
+/// A new bundle's root manifest: type `Argosy Manifest`, version `0.1.0`, the
+/// name, and a description when one is given. What `argosy init` writes,
+/// to a directory or into the store.
+pub(crate) fn initial_manifest(name: &str, description: Option<&str>) -> Result<Concept> {
+    let mut frontmatter = Mapping::new();
+    let mut field = |key: &str, value: &str| {
+        frontmatter.insert(
+            Value::String(key.to_string()),
+            Value::String(value.to_string()),
+        );
+    };
+    field("type", Manifest::TYPE);
+    field("name", name);
+    field("argosy_version", "0.1.0");
+    if let Some(description) = description {
+        field("description", description);
+    }
+    Concept::new(frontmatter, format!("# {name}\n"))
 }
 
 /// The file a concept is stored at, as a pack lists it: the id with its

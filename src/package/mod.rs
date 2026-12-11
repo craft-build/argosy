@@ -11,7 +11,7 @@ mod payload;
 mod tests;
 
 pub use archive::{bundle_content_hash, package, validate_integrity};
-pub use import::{ImportReport, import_styleguide_yaml};
+pub use import::{ImportReport, import_styleguide_yaml, import_styleguide_yaml_stored};
 pub use payload::pack_files;
 
 /// The integrity sidecar every package emits.

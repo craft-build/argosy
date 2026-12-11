@@ -626,12 +626,13 @@ async fn grounded_review_runs_the_pattern_prepass_and_validates_rule_uris() {
          ## Bad\n\n// TODO: handle errors\n"
         .parse()
         .unwrap();
-    argosy::LocalArgosy::open(&rig.cwd)
+    argosy::StoredArgosy::open(&rig.store, super::common::SLUG)
         .unwrap()
         .write_concept(
             argosy::Namespace::Styleguide,
             &"styleguide/general/no-stale-todos".parse().unwrap(),
             &rule,
+            argosy::store::Expect::Any,
         )
         .unwrap();
 

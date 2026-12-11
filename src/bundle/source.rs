@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use snafu::ResultExt;
 
 use crate::error::{Error, IoSnafu, Result};
-use crate::store::{Pack, PackEntry, StoreError};
+use crate::store::{Pack, PackEntry, PackFile, StoreError};
 
 use super::walk::{WalkEntry, WalkResult, sorted_walk};
 
@@ -52,6 +52,47 @@ pub(crate) trait BundleFiles {
     /// Every entry under `rel`, sorted by relative path; read failures are
     /// collected, never fatal.
     fn walk(&self, rel: &Path) -> WalkResult;
+}
+
+/// A bundle's files listed by `/`-separated path: a pack, or the files an
+/// import would leave, before they are stored anywhere.
+pub(crate) trait Listed {
+    /// The paths at or after `prefix` that lie under it, in path order.
+    fn paths_from<'a>(&'a self, prefix: &str) -> Vec<&'a str>;
+
+    /// Whether a file is listed at exactly `path`.
+    fn has(&self, path: &str) -> bool;
+
+    /// The content at `path`; `None` when there is no such file.
+    fn read_listed(&self, path: &str) -> Result<Option<Vec<u8>>>;
+}
+
+/// A bundle's files before they are stored: what an import would leave.
+pub(crate) struct Staged<'a>(pub(crate) &'a [PackFile]);
+
+impl Listed for Staged<'_> {
+    fn paths_from<'a>(&'a self, prefix: &str) -> Vec<&'a str> {
+        let mut paths: Vec<&str> = self.0.iter().map(|file| file.path.as_str()).collect();
+        paths.sort_unstable();
+        let start = paths.partition_point(|path| *path < prefix);
+        paths[start..]
+            .iter()
+            .take_while(|path| path.starts_with(prefix))
+            .copied()
+            .collect()
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.0.iter().any(|file| file.path == path)
+    }
+
+    fn read_listed(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .0
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.bytes.clone()))
+    }
 }
 
 /// A bundle's files as [`Argosy`](super::Argosy) owns them.
@@ -131,16 +172,39 @@ fn prefix(rel: &Path) -> String {
 }
 
 /// The entries at or after `prefix` whose path lies under it.
-fn under<'a>(pack: &'a Pack, prefix: &'a str) -> impl Iterator<Item = &'a PackEntry> + 'a {
+fn under<'a>(pack: &'a Pack, prefix: &str) -> impl Iterator<Item = &'a PackEntry> + 'a {
     let start = pack
         .entries()
         .partition_point(|entry| entry.path.as_str() < prefix);
-    pack.entries()[start..]
-        .iter()
-        .take_while(move |entry| entry.path.starts_with(prefix))
+    let rest = &pack.entries()[start..];
+    let end = rest.partition_point(|entry| entry.path.starts_with(prefix));
+    rest[..end].iter()
 }
 
-impl BundleFiles for Pack {
+impl Listed for Pack {
+    fn paths_from<'a>(&'a self, prefix: &str) -> Vec<&'a str> {
+        under(self, prefix)
+            .map(|entry| entry.path.as_str())
+            .collect()
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.entry(path).is_some()
+    }
+
+    fn read_listed(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        match Pack::read(self, path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(StoreError::Io { path, source }) => Err(Error::Io { path, source }),
+            Err(source) => Err(Error::Store { source }),
+        }
+    }
+}
+
+/// Every bundle of listed files reads the same way: a directory exists
+/// where a file lives under it, and nothing else does.
+impl<T: Listed> BundleFiles for T {
     fn root(&self) -> Option<&Path> {
         None
     }
@@ -149,26 +213,24 @@ impl BundleFiles for Pack {
         if rel.as_os_str().is_empty() {
             return Some(EntryKind::Dir);
         }
-        if self.entry(&posix(rel)).is_some() {
+        let path = posix(rel);
+        if self.has(&path) {
             return Some(EntryKind::File);
         }
-        under(self, &prefix(rel)).next().map(|_| EntryKind::Dir)
+        self.paths_from(&prefix(rel))
+            .first()
+            .map(|_| EntryKind::Dir)
     }
 
     fn read(&self, rel: &Path) -> Result<Option<Vec<u8>>> {
-        match Pack::read(self, &posix(rel)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(StoreError::NotFound { .. }) => Ok(None),
-            Err(StoreError::Io { path, source }) => Err(Error::Io { path, source }),
-            Err(source) => Err(Error::Store { source }),
-        }
+        self.read_listed(&posix(rel))
     }
 
     fn read_dir(&self, rel: &Path) -> Result<Vec<(OsString, EntryKind)>> {
         let prefix = prefix(rel);
         let mut out: Vec<(OsString, EntryKind)> = Vec::new();
-        for entry in under(self, &prefix) {
-            let rest = &entry.path[prefix.len()..];
+        for path in self.paths_from(&prefix) {
+            let rest = &path[prefix.len()..];
             // Sorted by path, so a directory's entries are consecutive.
             let (name, kind) = match rest.split_once('/') {
                 Some((dir, _)) => (dir, EntryKind::Dir),
@@ -189,8 +251,8 @@ impl BundleFiles for Pack {
         let prefix = prefix(rel);
         let mut walk = WalkResult::default();
         let mut dirs: HashSet<PathBuf> = HashSet::new();
-        for entry in under(self, &prefix) {
-            let rest = &entry.path[prefix.len()..];
+        for path in self.paths_from(&prefix) {
+            let rest = &path[prefix.len()..];
             let mut components = rest.split('/');
             let file = components.next_back().unwrap_or_default();
             let mut path = rel.to_path_buf();

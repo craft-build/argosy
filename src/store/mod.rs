@@ -39,13 +39,16 @@ mod codec;
 mod digest;
 mod engine;
 mod error;
+mod export;
 mod files;
 pub mod imports;
 mod index;
 mod journal;
 mod manifest;
+pub(crate) mod migrate;
 mod pack;
 mod passages;
+mod project;
 mod retention;
 mod search;
 #[cfg(test)]
@@ -61,14 +64,17 @@ use std::time::SystemTime;
 pub use digest::Digest;
 pub use engine::{
     BuildError, BundleStatus, EngineSettings, EngineStatus, EnsureReport, Excluded, IndexState,
-    OpenBundle, ProjectEngine,
+    OpenBundle, ProjectEngine, specs,
 };
 pub use error::{Result, StoreError};
+pub use export::Exported;
 pub use index::{
     ConceptFields, IndexMode, IndexSegment, IndexSpec, ModelIdentity, Passage, PassageInput,
 };
 pub use manifest::{Import, Integrity, Local, Manifest, Pin, Version};
+pub use migrate::{Migration, OldLocal};
 pub use pack::{Pack, PackDiff, PackEntry, PackFile};
+pub use project::Project;
 pub use search::{Hit, Visible, lexical_leg, vector_leg};
 
 use error::io_at;
@@ -147,6 +153,11 @@ impl<'a> LocalContent<'a> {
         self.files.keys().map(String::as_str)
     }
 
+    /// Every file, sorted by path.
+    pub fn files(&self) -> impl Iterator<Item = &'a PackFile> {
+        self.files.values()
+    }
+
     /// Whether the bundle has no files.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
@@ -210,11 +221,20 @@ pub struct DamagedImport {
 /// next version replaced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct History {
-    /// The version.
+    /// The version, with when it was the local bundle and when it stopped.
     pub version: Version,
     /// The paths added, changed or removed between this version and the one
     /// that replaced it, once each.
     pub changed: Vec<String>,
+}
+
+/// One index segment file on disk, known by its name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentFile {
+    /// The spec the segment was built for.
+    pub spec: Digest,
+    /// When the segment was written.
+    pub modified: SystemTime,
 }
 
 /// A handle on the store directory; cheap, and holds no lock.
@@ -238,6 +258,104 @@ impl Store {
             files::create_private_dir(&dir)?;
         }
         Ok(store)
+    }
+
+    /// The store under `state_root`: `<state_root>/store`, beside the
+    /// `projects/` slots that predate it.
+    pub fn at(state_root: &Path) -> Result<Self> {
+        Self::open(state_root.join("store"))
+    }
+
+    /// [`Self::at`] for a reader: nothing is created, so a state root
+    /// without a store reads as one that lists nothing.
+    pub fn existing(state_root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: state_root.join("store"),
+        })
+    }
+
+    /// The user's store, under the argosy state directory.
+    pub fn open_default() -> crate::error::Result<Self> {
+        Ok(Self::at(&crate::pull::state_dir()?)?)
+    }
+
+    /// The directory this store is in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The directory of `scope`'s manifest.
+    pub fn scope_dir(&self, scope: &imports::Scope) -> Result<PathBuf> {
+        match scope {
+            imports::Scope::Global => Ok(self.global_dir()),
+            imports::Scope::Project(slug) => self.project_dir(slug),
+        }
+    }
+
+    /// Whether the project has an index at all: a segment on disk for any
+    /// version of its local bundle, kept or superseded, or for a bundle it
+    /// lists. This is what decides whether a write brings the index up to
+    /// date, rather than leaving a first build to `index build` or to a
+    /// session's open.
+    pub fn has_index(&self, slug: &str) -> bool {
+        let any = |dir: &Path| {
+            fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".idx"))
+            })
+        };
+        if any(&self.root.join("projects").join(slug).join("index")) {
+            return true;
+        }
+        self.snapshot(slug).is_ok_and(|snapshot| {
+            snapshot.bundles.iter().any(|bundle| {
+                self.segments(slug, bundle.origin, bundle.pack.id())
+                    .is_ok_and(|listed| !listed.is_empty())
+            })
+        })
+    }
+
+    /// A second handle on the pack of a bundle that `origin`'s scope lists,
+    /// as a reader takes it: the manifest's own handle stays what the
+    /// store's calls use.
+    pub fn open_pack(&self, slug: &str, origin: Origin, pack: Digest) -> Result<Pack> {
+        Pack::open(&self.area(slug, origin)?.join("packs"), pack)
+    }
+
+    /// `scope`'s manifest as it is on disk. A scope never written to reads
+    /// as the default.
+    pub fn manifest(&self, scope: &imports::Scope) -> Result<Manifest> {
+        Manifest::load(&self.scope_dir(scope)?)
+    }
+
+    /// The index segment files on disk for the pack `pack` of a bundle in
+    /// `origin`'s scope, by spec. Read by name only: nothing is opened or
+    /// checked.
+    pub fn segments(
+        &self,
+        slug: &str,
+        origin: Origin,
+        pack_id: Digest,
+    ) -> Result<Vec<SegmentFile>> {
+        let dir = self.area(slug, origin)?.join("index");
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(io_at(&dir))? {
+            let entry = entry.map_err(io_at(&dir))?;
+            let Some((pack, spec)) = files::segment_name(&entry.file_name()) else {
+                continue;
+            };
+            if pack != pack_id {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push(SegmentFile { spec, modified });
+        }
+        Ok(out)
     }
 
     fn shared(&self) -> PathBuf {
@@ -277,7 +395,7 @@ impl Store {
     }
 
     /// The directory holding `origin`'s packs and index segments.
-    fn area(&self, slug: &str, origin: Origin) -> Result<PathBuf> {
+    pub(crate) fn area(&self, slug: &str, origin: Origin) -> Result<PathBuf> {
         match origin {
             Origin::Local => self.project_dir(slug),
             Origin::Project | Origin::Global => Ok(self.shared()),
@@ -589,8 +707,20 @@ impl Store {
     /// `Ok(None)` for a path that version lacked; a version retention has
     /// dropped is [`StoreError::VersionGone`].
     pub fn read_version(&self, slug: &str, version: Digest, path: &str) -> Result<Option<Vec<u8>>> {
+        let kept = self.kept_pack(slug, version)?;
+        match kept.read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The pack of a local version `slug` still keeps: the current one or a
+    /// previous one. A version retention has dropped is
+    /// [`StoreError::VersionGone`].
+    pub(crate) fn kept_pack(&self, slug: &str, version: Digest) -> Result<Pack> {
         let dir = self.project_dir(slug)?;
-        let kept = loop {
+        loop {
             let manifest = Manifest::load(&dir)?;
             let listed = manifest.local.is_some_and(|local| local.pack == version)
                 || manifest.previous.iter().any(|kept| kept.pack == version);
@@ -605,13 +735,8 @@ impl Store {
                         return Err(error);
                     }
                 }
-                found => break found?,
+                found => return found,
             }
-        };
-        match kept.read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(StoreError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error),
         }
     }
 

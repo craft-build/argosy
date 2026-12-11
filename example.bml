@@ -30,8 +30,9 @@ paths {
     # $XDG_CACHE_HOME/argosy/embeddings (or ~/.cache/argosy/embeddings).
     # embed_cache_dir = "~/.cache/argosy-embeddings"
 
-    # File name of the derived index inside a project's state directory
-    # (<state>/projects/<slug>/). A plain file name; paths are rejected.
+    # No effect any more: the index is kept in the store under the state
+    # directory. Accepted so an existing configuration still loads, and
+    # removed in a coming release.
     # index_db_name = "index.db"
 }
 
@@ -140,7 +141,9 @@ index {
 package {
     # Default artifact format for `argosy package`: "dir" or "tar.gz".
     format = "dir"
-    # Ship the `.argosy/` index cache inside artifacts.
+    # No effect any more: the index is kept in the store, outside the
+    # bundle. `argosy package` warns when it is set; removed in a coming
+    # release.
     include_index = false
 }
 

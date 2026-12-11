@@ -12,7 +12,7 @@ use semver::Version;
 
 use crate::concept::{Concept, ConceptId};
 use crate::error::{Error, IoSnafu, NotAnArgosySnafu, Result};
-use crate::store::Pack;
+use crate::store::{Pack, PackFile};
 use snafu::ResultExt;
 
 use super::manifest::{Manifest, is_safe_bundle_name, is_safe_component, scalar_str};
@@ -155,6 +155,18 @@ impl Argosy {
     /// directory: it works on a pack [`Argosy::from_pack`] would refuse.
     pub fn validate_pack(pack: &Pack) -> ValidationReport {
         Self::validate_files(pack)
+    }
+
+    /// Validates this opened bundle, as [`Argosy::validate`] does a
+    /// directory: whichever form it was opened from.
+    pub fn validate_opened(&self) -> ValidationReport {
+        Self::validate_files(self.source())
+    }
+
+    /// Validates the bundle a set of files would make, before they are
+    /// stored: what an import runs on the bundle as it would be left.
+    pub(crate) fn validate_staged(files: &[PackFile]) -> ValidationReport {
+        Self::validate_files(&crate::bundle::Staged(files))
     }
 
     fn validate_files(files: &impl BundleFiles) -> ValidationReport {

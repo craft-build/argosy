@@ -10,7 +10,8 @@ use yaml_serde::{Mapping, Value};
 use crate::bundle::{Finding, Severity};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{IoSnafu, Result};
-use crate::local::LocalArgosy;
+use crate::local::{LocalArgosy, StoredArgosy};
+use crate::store::Expect;
 
 /// The outcome of an [`import_styleguide_yaml`] run.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -25,12 +26,53 @@ pub struct ImportReport {
     pub yaml_files_seen: usize,
 }
 
+/// What the YAML import needs of the local argosy it writes to, whichever
+/// way that one is stored.
+trait Sink {
+    /// Whether the bundle holds a file at the bundle-relative `rel`.
+    fn has(&self, rel: &str) -> bool;
+    /// Writes a rule that is not there yet.
+    fn write_new(&self, id: &ConceptId, concept: &Concept) -> Result<()>;
+}
+
+impl Sink for LocalArgosy {
+    fn has(&self, rel: &str) -> bool {
+        self.root().join(rel).exists()
+    }
+
+    fn write_new(&self, id: &ConceptId, concept: &Concept) -> Result<()> {
+        self.write_rule(id, concept).map(|_| ())
+    }
+}
+
+impl Sink for StoredArgosy {
+    fn has(&self, rel: &str) -> bool {
+        self.read(rel).ok().flatten().is_some()
+    }
+
+    fn write_new(&self, id: &ConceptId, concept: &Concept) -> Result<()> {
+        self.write_rule(id, concept, Expect::Absent).map(|_| ())
+    }
+}
+
 /// Imports Craft YAML rule sets into the local argosy's `styleguide/`
 /// namespace.
 ///
 /// One concept per rule at
 /// `styleguide/<language or "general">/<category or "misc">/<RULE-ID>.md`.
 pub fn import_styleguide_yaml(local: &LocalArgosy, yaml_dir: &Path) -> Result<ImportReport> {
+    import_yaml(local, yaml_dir)
+}
+
+/// [`import_styleguide_yaml`] into a local argosy the store holds.
+pub fn import_styleguide_yaml_stored(
+    local: &StoredArgosy,
+    yaml_dir: &Path,
+) -> Result<ImportReport> {
+    import_yaml(local, yaml_dir)
+}
+
+fn import_yaml(sink: &impl Sink, yaml_dir: &Path) -> Result<ImportReport> {
     let mut report = ImportReport::default();
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(yaml_dir)
         .context(IoSnafu {
@@ -76,7 +118,7 @@ pub fn import_styleguide_yaml(local: &LocalArgosy, yaml_dir: &Path) -> Result<Im
                 continue;
             }
         };
-        import_rule_file(local, &value, &path, &mut report);
+        import_rule_file(sink, &value, &path, &mut report);
     }
     Ok(report)
 }
@@ -85,7 +127,7 @@ pub fn import_styleguide_yaml(local: &LocalArgosy, yaml_dir: &Path) -> Result<Im
 ///
 /// Accepts a bare sequence or a mapping with a `rules:` sequence; anything
 /// else is one file-level finding.
-fn import_rule_file(local: &LocalArgosy, value: &Value, file: &Path, report: &mut ImportReport) {
+fn import_rule_file(sink: &impl Sink, value: &Value, file: &Path, report: &mut ImportReport) {
     let rules = match value {
         Value::Sequence(items) => Some(items.clone()),
         Value::Mapping(map) => match map.get("rules") {
@@ -114,7 +156,7 @@ fn import_rule_file(local: &LocalArgosy, value: &Value, file: &Path, report: &mu
             ));
             continue;
         };
-        import_one_rule(local, &rule, file, &defaults, report);
+        import_one_rule(sink, &rule, file, &defaults, report);
     }
 }
 
@@ -363,7 +405,7 @@ fn example_items(
 
 /// Writes one converted rule under `styleguide/` (or records why not).
 fn import_one_rule(
-    local: &LocalArgosy,
+    sink: &impl Sink,
     rule: &Mapping,
     file: &Path,
     defaults: &FileDefaults,
@@ -397,12 +439,12 @@ fn import_one_rule(
         }
     };
     let rel = id.to_relative_path();
-    if local.root().join(&rel).exists() {
+    if sink.has(&rel.to_string_lossy()) {
         report.skipped_existing.push(rule_id);
         return;
     }
-    match local.write_rule(&id, &concept) {
-        Ok(_) => report.written += 1,
+    match sink.write_new(&id, &concept) {
+        Ok(()) => report.written += 1,
         Err(e) => report.findings.push(Finding::new(
             Severity::Error,
             None,

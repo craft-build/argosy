@@ -17,6 +17,7 @@ mod edits;
 mod engine;
 mod engine_search;
 mod imports;
+mod migrate;
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -1587,6 +1588,146 @@ fn export_restores_the_exact_files() {
     assert!(
         pack.export(&dest).is_err(),
         "never writes into existing files"
+    );
+}
+
+#[test]
+fn export_names_a_bundle_by_name_or_a_kept_local_version() {
+    use crate::index::tests::make_argosy;
+    use crate::package::pack_files;
+    use engine::put_all;
+
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    put_all(
+        &store,
+        "p",
+        make_argosy("local", &[("document/a.md", "first")]).path(),
+    );
+    let first = find(&store.snapshot("p").unwrap(), Origin::Local).pack.id();
+    put_all(
+        &store,
+        "p",
+        make_argosy("local", &[("document/a.md", "second")]).path(),
+    );
+    let current = find(&store.snapshot("p").unwrap(), Origin::Local).pack.id();
+    assert_ne!(first, current);
+
+    let out = |name: &str| scratch.0.join(name);
+    let now = store.export("p", "local", None, &out("now")).unwrap();
+    assert_eq!(now.version, current);
+    assert_eq!(now.origin, Origin::Local);
+    assert_eq!(now.files, 2);
+    assert_eq!(
+        now.argosy_version.as_ref().map(|v| v.to_string()),
+        Some("0.3.1".into())
+    );
+    assert_eq!(
+        fs::read(out("now").join("document/a.md")).unwrap(),
+        b"second"
+    );
+
+    let then = store
+        .export("p", "local", Some(first), &out("then"))
+        .unwrap();
+    assert_eq!(then.version, first);
+    assert_eq!(
+        fs::read(out("then").join("document/a.md")).unwrap(),
+        b"first"
+    );
+
+    // A version retention has dropped, a bundle nobody lists, a directory
+    // that is already there, and a version of an import.
+    let error = store
+        .export("p", "local", Some(Digest::of(b"never")), &out("gone"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::Error::Store {
+                source: StoreError::VersionGone { .. }
+            }
+        ),
+        "{error:?}"
+    );
+    let error = store
+        .export("p", "no-such", None, &out("none"))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::UnknownArgosy { .. }),
+        "{error:?}"
+    );
+    let error = store.export("p", "local", None, &out("now")).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(!out("gone").exists() && !out("none").exists());
+
+    store
+        .install_project(
+            "p",
+            "rules",
+            pinned("c0ffee"),
+            pack_files(make_argosy("rules", &[("skill/one.md", "Skill.")]).path()).unwrap(),
+        )
+        .unwrap();
+    let import = store.export("p", "rules", None, &out("import")).unwrap();
+    assert_eq!(import.name, "rules");
+    assert_eq!(import.origin, Origin::Project);
+    assert!(
+        fs::read_to_string(out("import").join("skill/one.md"))
+            .unwrap()
+            .contains("Skill.")
+    );
+    let error = store
+        .export("p", "rules", Some(first), &out("import-version"))
+        .unwrap_err();
+    assert!(error.to_string().contains("`--version`"), "{error}");
+}
+
+#[test]
+fn segments_are_listed_by_spec_and_time_without_being_opened() {
+    use crate::index::EmbeddingProvider as _;
+    use crate::index::tests::make_argosy;
+    use engine::{ensure, put_all};
+
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    put_all(
+        &store,
+        "p",
+        make_argosy("local", &[("document/a.md", "A document.")]).path(),
+    );
+    let snapshot = store.snapshot("p").unwrap();
+    let local = find(&snapshot, Origin::Local).pack.id();
+    assert!(
+        store
+            .segments("p", Origin::Local, local)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut engine = engine::with_mock(&store);
+    ensure(&mut engine);
+    let (vectors, lexical) = specs(
+        crate::index::tests::MockEmbedder::new().model_id(),
+        &crate::index::ChunkConfig::default(),
+    );
+    let mut listed: Vec<(Digest, SystemTime)> = store
+        .segments("p", Origin::Local, local)
+        .unwrap()
+        .into_iter()
+        .map(|segment| (segment.spec, segment.modified))
+        .collect();
+    listed.sort();
+    let mut wanted = vec![vectors.id(), lexical.id()];
+    wanted.sort();
+    assert_eq!(
+        listed.iter().map(|(spec, _)| *spec).collect::<Vec<_>>(),
+        wanted
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|(_, modified)| *modified > SystemTime::UNIX_EPOCH)
     );
 }
 

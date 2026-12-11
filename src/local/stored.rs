@@ -6,6 +6,8 @@
 //! Both writers refuse the same edits: the rules live in [`super`], and this
 //! module only decides where the content comes from and where it goes.
 
+use std::path::Path;
+
 use snafu::ensure;
 
 use crate::bundle::{Argosy, Namespace};
@@ -17,9 +19,21 @@ use crate::error::{
 use crate::store::{Digest, Edit, Expect, Pack, PackFile, Store, StoreError};
 
 use super::{
-    Promotion, PromotionTarget, check_delete, file_path, prepare_write, promotion_draft,
-    resolve_rel, unmet,
+    Promotion, PromotionTarget, check_bundle_name, check_delete, file_path, initial_manifest,
+    prepare_write, promotion_draft, resolve_rel, unmet,
 };
+
+/// What an import left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imported {
+    /// Files the bundle did not have, now stored.
+    pub added: Vec<String>,
+    /// Files already there, byte for byte.
+    pub unchanged: usize,
+    /// Files that were there with other content, replaced because the import
+    /// was allowed to.
+    pub replaced: Vec<String>,
+}
 
 /// What a write left behind: the file as a pack names it, its digest, and
 /// whether the write created it.
@@ -86,6 +100,143 @@ impl StoredArgosy {
             slug: slug.to_string(),
             name,
         })
+    }
+
+    /// Creates the project's local bundle in the store: the root
+    /// `argosy.md` (version `0.1.0`) and nothing else, since a pack holds
+    /// files, not directories. Refuses when the project already has one. See
+    /// [`LocalArgosy::init`], which writes the same manifest into a
+    /// directory.
+    pub fn init(store: &Store, slug: &str, name: &str, description: Option<&str>) -> Result<Self> {
+        check_bundle_name(name)?;
+        let bytes = initial_manifest(name, description)?
+            .to_string()
+            .into_bytes();
+        store.commit_local::<_, Error>(slug, |content| {
+            ensure!(
+                content.is_empty(),
+                ValidationSnafu {
+                    reason: match content
+                        .get("argosy.md")
+                        .and_then(|bytes| Concept::from_bytes(bytes, "argosy.md").ok())
+                        .and_then(|manifest| {
+                            manifest.frontmatter_str("name").map(str::to_string)
+                        })
+                    {
+                        Some(name) => format!(
+                            "`{name}` is already this project's local bundle; `argosy import <dir>` \
+                             adds files to it"
+                        ),
+                        None => "this project already has files in the store; `argosy import \
+                                <dir>` adds to them"
+                            .to_string(),
+                    },
+                }
+            );
+            Ok((
+                (),
+                vec![Edit::Put {
+                    file: PackFile {
+                        path: "argosy.md".to_string(),
+                        bytes,
+                        executable: false,
+                    },
+                    expect: Expect::Absent,
+                }],
+            ))
+        })?;
+        Self::open(store, slug)
+    }
+
+    /// The local bundle opened for reading, from a fresh snapshot: what
+    /// `validate` and `package` run on. It must open as an argosy, as
+    /// [`Self::open`] required one to.
+    pub fn argosy(&self) -> Result<Argosy> {
+        match self.pack()? {
+            Some(pack) => Ok(Argosy::from_pack(pack)?),
+            None => NotAnArgosySnafu {
+                path: self.store.project_dir(&self.slug)?,
+                reason: "no local bundle for this project in the store — run `argosy init` \
+                         in the project root"
+                    .to_string(),
+            }
+            .fail(),
+        }
+    }
+
+    /// Loads the files of the bundle at `dir` into the local bundle, under
+    /// the project lock: a file the bundle lacks is added, one already there
+    /// byte for byte is left alone, and one there with other content is
+    /// refused unless `overwrite` is set, when it is replaced. Nothing is
+    /// deleted.
+    ///
+    /// The bundle as it would be left is validated first, to the standard of
+    /// `argosy validate`: an error finding refuses the whole import, and
+    /// nothing is written. Neither is a differing file, unless `overwrite`.
+    pub fn import(&self, dir: impl AsRef<Path>, overwrite: bool) -> Result<Imported> {
+        let dir = dir.as_ref();
+        let incoming = crate::package::pack_files(dir)?;
+        self.store
+            .commit_local::<_, Error>(&self.slug, |content| {
+                let mut report = Imported::default();
+                let mut edits = Vec::new();
+                let mut merged: Vec<PackFile> = content.files().cloned().collect();
+                let mut conflicts = Vec::new();
+                for file in incoming {
+                    match content.digest(&file.path) {
+                        Some(digest) if digest == Digest::of(&file.bytes) => {
+                            report.unchanged += 1;
+                        }
+                        Some(_) if !overwrite => conflicts.push(file.path.clone()),
+                        Some(_) => {
+                            merged.retain(|have| have.path != file.path);
+                            report.replaced.push(file.path.clone());
+                            edits.push(Edit::Put {
+                                file: file.clone(),
+                                expect: Expect::Any,
+                            });
+                            merged.push(file);
+                        }
+                        None => {
+                            report.added.push(file.path.clone());
+                            edits.push(Edit::Put {
+                                file: file.clone(),
+                                expect: Expect::Absent,
+                            });
+                            merged.push(file);
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    return ValidationSnafu {
+                        reason: format!(
+                            "{} file(s) in `{}` differ from the stored bundle ({}); nothing was \
+                             imported — pass `--overwrite` to replace them",
+                            conflicts.len(),
+                            dir.display(),
+                            conflicts.join(", ")
+                        ),
+                    }
+                    .fail();
+                }
+                let validation = Argosy::validate_staged(&merged);
+                let errors = validation
+                    .findings()
+                    .iter()
+                    .filter(|finding| finding.severity == crate::bundle::Severity::Error)
+                    .count();
+                ensure!(
+                    errors == 0,
+                    ValidationSnafu {
+                        reason: format!(
+                            "{errors} finding(s) would make the local bundle invalid; nothing was \
+                             imported:\n{validation}"
+                        )
+                    }
+                );
+                Ok((report, edits))
+            })
+            .map(|commit| commit.value)
     }
 
     /// The store the local bundle is in.
