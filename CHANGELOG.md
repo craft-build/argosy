@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(store)* the project engine: opens a project's bundles from the store, refreshes when a manifest moves, builds a lexical-only segment before any embedding so content stays searchable when the model is down, reuses vectors from a bundle's previous version and from other bundles, and searches with both legs. Not wired into the CLI or MCP yet, so no behaviour change
 - *(local)* `StoredArgosy`: the local argosy's write surface through the store, where an edit's expectation is checked under the project lock
 - *(store)* `Store::history` and `Store::read_version`: the local bundle's kept versions and what each changed, and a file as an older version held it
+- *(store)* pull, update, remove and sync into the store (`argosy::store::imports`): git still fetches, and an accepted clone becomes a pack and a manifest entry; a commit finds the scope as it left it; `argosy.lock` is written back from the manifest, which is authoritative; a damaged import is excluded and reported while the rest of the project still opens; vectors are built at the end of a pull or an update, and a model that is down is a warning. Not wired into the CLI yet, so no behaviour change
 
 ### Changed
 

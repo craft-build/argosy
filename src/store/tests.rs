@@ -16,6 +16,7 @@ mod search;
 mod edits;
 mod engine;
 mod engine_search;
+mod imports;
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -1145,9 +1146,18 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
         let mut bad = good.clone();
         bad[at] ^= 1;
         fs::write(pack, &bad).unwrap();
-        let read = store
-            .snapshot("p")
-            .and_then(|s| find(&s, Origin::Global).pack.read("a.md"));
+        // Damage in the file table is seen as the pack is opened, and the
+        // import is left out of the snapshot and reported; damage in a file
+        // is seen as the file is read.
+        let snapshot = store.snapshot("p").unwrap();
+        let read = match snapshot.bundles.first() {
+            Some(bundle) => bundle.pack.read("a.md").map(|_| ()),
+            None => {
+                assert_eq!(snapshot.damaged.len(), 1, "byte {at}");
+                assert_eq!(snapshot.damaged[0].name, "rules");
+                continue;
+            }
+        };
         assert!(read.is_err(), "a flipped bit at byte {at} went unnoticed");
     }
     // Pulling the same bundle again repairs it.
@@ -1169,10 +1179,17 @@ fn damaged_content_is_refused_and_a_damaged_index_is_rebuilt() {
         "{error}"
     );
     assert_eq!(fs::read(pack).unwrap(), newer);
-    assert!(matches!(
-        store.snapshot("p"),
-        Err(StoreError::UnsupportedVersion { .. })
-    ));
+    let snapshot = store.snapshot("p").unwrap();
+    assert!(snapshot.bundles.is_empty());
+    assert_eq!(snapshot.damaged.len(), 1);
+    assert!(
+        matches!(
+            snapshot.damaged[0].error,
+            StoreError::UnsupportedVersion { version: 2, .. }
+        ),
+        "{:?}",
+        snapshot.damaged[0].error
+    );
 }
 
 #[test]

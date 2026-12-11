@@ -252,7 +252,7 @@ fn ensure_checkout_target(url: &str, root: &Path, name: &str) -> Result<()> {
 
 /// True iff `commit` is a 40- or 64-hex-digit object id, so it can never be
 /// parsed by git as an option or a path.
-fn ensure_valid_commit_id(commit: &str) -> Result<()> {
+pub(crate) fn ensure_valid_commit_id(commit: &str) -> Result<()> {
     let well_formed =
         (commit.len() == 40 || commit.len() == 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
     ensure!(
@@ -268,7 +268,7 @@ fn ensure_valid_commit_id(commit: &str) -> Result<()> {
 
 /// Runs `git` inside `dir`, mapping a non-zero exit to a validation error
 /// that carries git's stderr.
-fn git_in_dir(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn git_in_dir(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -290,7 +290,7 @@ fn git_in_dir(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
 }
 
 /// Clones `url` into `dest`, removing `dest` on failure.
-fn clone_url_to(url: &str, dest: &Path) -> Result<()> {
+pub(crate) fn clone_url_to(url: &str, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest.parent().unwrap_or_else(|| Path::new("."))).context(IoSnafu {
         path: dest.to_path_buf(),
     })?;
@@ -375,7 +375,7 @@ pub fn import_integrity_stamp(checkout: &Path) -> PathBuf {
 ///
 /// Symlinks count as absent: a symlinked sidecar is in attacker-reachable
 /// space and must never be followed.
-fn sidecar_is_regular_file(checkout: &Path) -> bool {
+pub(crate) fn sidecar_is_regular_file(checkout: &Path) -> bool {
     std::fs::symlink_metadata(checkout.join(crate::package::INTEGRITY_FILENAME))
         .is_ok_and(|m| m.file_type().is_file())
 }
@@ -1086,7 +1086,7 @@ fn change_counts(old: &Path, new: &Path) -> Result<ChangeCounts> {
 
 impl ChangeCounts {
     /// Counts one changed file into its bucket, by first path component.
-    fn bump(&mut self, rel: &Path) {
+    pub(crate) fn bump(&mut self, rel: &Path) {
         match rel
             .components()
             .next()
@@ -1169,7 +1169,7 @@ fn review_diff(root: &Path, name: &str, candidate: &Path) -> Result<String> {
 /// `a/<ns>/…` / `b/<ns>/…` headers, so the review diff names book paths,
 /// not state-dir scratch directories. Only diff header line shapes are
 /// touched; body lines pass through verbatim.
-fn normalize_diff_paths(diff: &str, old_arg: &str, new_arg: &str, ns: &str) -> String {
+pub(crate) fn normalize_diff_paths(diff: &str, old_arg: &str, new_arg: &str, ns: &str) -> String {
     let header = |line: &str| {
         line.starts_with("diff --git")
             || line.starts_with("--- ")

@@ -264,6 +264,7 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
                 project: Manifest::default(),
                 global: Manifest::default(),
                 bundles: Vec::new(),
+                damaged: Vec::new(),
             },
             loaded: Vec::new(),
             excluded: Vec::new(),
@@ -724,6 +725,22 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
                 names[at] = Some(self.loaded[index].name.clone());
                 continue;
             }
+            // An import is checked against its file table as it is loaded,
+            // once per process: a tampered one is excluded here, before a
+            // segment built for it is served. The local bundle cannot be
+            // excluded, and each of its writes already reads back the whole
+            // pack; its reads are checked as they happen.
+            if bundle.origin != Origin::Local
+                && let Err(error) = bundle.pack.verify()
+            {
+                excluded[at] = Some(Excluded {
+                    name: bundle.name.clone().unwrap_or_default(),
+                    reason: error.to_string(),
+                    key,
+                    pack: bundle.pack.id(),
+                });
+                continue;
+            }
             // The manifest is read through the snapshot's own pack: the bundle
             // is opened as an argosy only if it is ever chunked.
             match Argosy::read_manifest(&bundle.pack, bundle.pack.path()) {
@@ -785,7 +802,15 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
         }
         self.snapshot = snapshot;
         self.loaded = current;
-        self.excluded = excluded.into_iter().flatten().collect();
+        // Imports the store could not open at all are excluded with the ones
+        // that would not open as argosys.
+        let unopenable = self.snapshot.damaged.iter().map(|damaged| Excluded {
+            name: damaged.name.clone(),
+            reason: damaged_reason(&damaged.error),
+            key: (damaged.origin, Some(damaged.name.clone())),
+            pack: damaged.pack,
+        });
+        self.excluded = excluded.into_iter().flatten().chain(unopenable).collect();
         self.superseded = superseded;
         Ok(())
     }
@@ -978,6 +1003,16 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
             Err(error) if embedded > 0 => Built::Model(reason(error)),
             Err(error) => Built::Unbuildable(reason(error)),
         })
+    }
+}
+
+/// Why an import's pack could not be opened, with what to do about it.
+fn damaged_reason(error: &StoreError) -> String {
+    match error {
+        error @ (StoreError::MissingPack { .. } | StoreError::Corrupt { .. }) => {
+            format!("{error}; `argosy sync` fetches it again")
+        }
+        error => error.to_string(),
     }
 }
 

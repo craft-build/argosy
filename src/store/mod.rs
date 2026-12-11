@@ -40,6 +40,7 @@ mod digest;
 mod engine;
 mod error;
 mod files;
+pub mod imports;
 mod index;
 mod journal;
 mod manifest;
@@ -185,6 +186,24 @@ pub struct Snapshot {
     pub global: Manifest,
     /// Local first, then project imports, then globals.
     pub bundles: Vec<Bundle>,
+    /// Pulled bundles a manifest lists whose pack cannot be opened, so they
+    /// are not in `bundles`. The rest of the project still opens; these are
+    /// reported, as [`ProjectEngine::excluded`] reports them.
+    pub damaged: Vec<DamagedImport>,
+}
+
+/// A pulled bundle a manifest lists whose pack is missing, damaged, or written
+/// by a newer argosy.
+#[derive(Debug)]
+pub struct DamagedImport {
+    /// The checkout name.
+    pub name: String,
+    /// Which scope lists it.
+    pub origin: Origin,
+    /// The pack it looked for.
+    pub pack: Digest,
+    /// Why the pack could not be opened.
+    pub error: StoreError,
 }
 
 /// One kept version of a project's local bundle, and what changed when the
@@ -267,62 +286,81 @@ impl Store {
 
     /// Opens every bundle `slug` can see. Takes no lock and never waits for a
     /// writer.
+    ///
+    /// An import whose pack cannot be opened is left out and listed in
+    /// [`Snapshot::damaged`], so one damaged import does not stop the rest of
+    /// the project opening. The local bundle is the one a project cannot work
+    /// without, so damage there is an error.
     pub fn snapshot(&self, slug: &str) -> Result<Snapshot> {
         let project_dir = self.project_dir(slug)?;
         loop {
             let project = Manifest::load(&project_dir)?;
             let global = Manifest::load(&self.global_dir())?;
-            match self.open_bundles(slug, &project, &global) {
-                Ok(bundles) => {
-                    return Ok(Snapshot {
-                        project,
-                        global,
-                        bundles,
-                    });
-                }
-                // A pack can be retired between reading the manifest and opening
-                // it. If the manifests moved on, so do we; if not, it is missing.
-                // On Windows a deleted file's name lingers while another
-                // process still holds it, and opening it is refused rather
-                // than reported absent.
-                Err(error @ (StoreError::MissingPack { .. } | StoreError::Io { .. })) => {
-                    if Manifest::load(&project_dir)? == project
-                        && Manifest::load(&self.global_dir())? == global
-                    {
+            // A pack can be retired between reading the manifest and opening
+            // it. If the manifests moved on, so do we. On Windows a deleted
+            // file's name lingers while another process still holds it, and
+            // opening it is refused rather than reported absent.
+            let moved = || -> Result<bool> {
+                Ok(Manifest::load(&project_dir)? != project
+                    || Manifest::load(&self.global_dir())? != global)
+            };
+            let local = match &project.local {
+                Some(local) => match Pack::open(&project_dir.join("packs"), local.pack) {
+                    Ok(pack) => Some(pack),
+                    Err(error @ (StoreError::MissingPack { .. } | StoreError::Io { .. })) => {
+                        if moved()? {
+                            continue;
+                        }
                         return Err(error);
                     }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn open_bundles(
-        &self,
-        slug: &str,
-        project: &Manifest,
-        global: &Manifest,
-    ) -> Result<Vec<Bundle>> {
-        let mut bundles = Vec::new();
-        if let Some(local) = &project.local {
-            bundles.push(Bundle {
-                name: None,
-                origin: Origin::Local,
-                pin: None,
-                pack: Pack::open(&self.area(slug, Origin::Local)?.join("packs"), local.pack)?,
-            });
-        }
-        for (manifest, origin) in [(project, Origin::Project), (global, Origin::Global)] {
-            for (name, import) in &manifest.imports {
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            let mut bundles = Vec::new();
+            if let Some(pack) = local {
                 bundles.push(Bundle {
-                    name: Some(name.clone()),
-                    origin,
-                    pin: Some(import.pin.clone()),
-                    pack: Pack::open(&self.shared().join("packs"), import.pack)?,
+                    name: None,
+                    origin: Origin::Local,
+                    pin: None,
+                    pack,
                 });
             }
+            let mut damaged = Vec::new();
+            for (manifest, origin) in [(&project, Origin::Project), (&global, Origin::Global)] {
+                for (name, import) in &manifest.imports {
+                    match Pack::open(&self.shared().join("packs"), import.pack) {
+                        Ok(pack) => bundles.push(Bundle {
+                            name: Some(name.clone()),
+                            origin,
+                            pin: Some(import.pin.clone()),
+                            pack,
+                        }),
+                        Err(error) => damaged.push(DamagedImport {
+                            name: name.clone(),
+                            origin,
+                            pack: import.pack,
+                            error,
+                        }),
+                    }
+                }
+            }
+            if damaged.iter().any(|damaged| {
+                matches!(
+                    damaged.error,
+                    StoreError::MissingPack { .. } | StoreError::Io { .. }
+                )
+            }) && moved()?
+            {
+                continue;
+            }
+            return Ok(Snapshot {
+                project,
+                global,
+                bundles,
+                damaged,
+            });
         }
-        Ok(bundles)
     }
 
     /// True iff neither manifest has changed since `snapshot` was taken: the

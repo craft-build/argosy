@@ -268,26 +268,34 @@ impl Pack {
     pub fn export(&self, dest: &Path) -> Result<()> {
         fs::create_dir(dest).map_err(io_at(dest))?;
         for file in self.read_all()? {
-            let path = dest.join(&file.path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(io_at(parent))?;
-            }
-            // `create_new` is the backstop for two names that fold together
-            // on a case-insensitive disk, which `check_paths` refuses: they
-            // must fail, not merge.
-            let mut options = File::options();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            if file.executable {
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o777);
-            }
-            options
-                .open(&path)
-                .and_then(|mut out| io::Write::write_all(&mut out, &file.bytes))
-                .map_err(io_at(&path))?;
+            write_file(&dest.join(&file.path), &file.bytes, file.executable)?;
         }
         Ok(())
     }
+}
+
+/// Writes one exported file, with its execute bit. The parent directories are
+/// created; the file itself must not exist.
+///
+/// `create_new` is the backstop for two names that fold together on a
+/// case-insensitive disk, which `check_paths` refuses: they must fail, not
+/// merge.
+pub(super) fn write_file(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_at(parent))?;
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if executable {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    options
+        .open(path)
+        .and_then(|mut out| io::Write::write_all(&mut out, bytes))
+        .map_err(io_at(path))
 }
 
 /// The entries, and where the last one's content must end.

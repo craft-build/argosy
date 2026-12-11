@@ -1542,19 +1542,20 @@ fn a_corrupt_concept_file_is_its_bundles_failure_not_the_stores() {
     let pack = imported(&store, "damaged", &damaged);
     damage(&store, pack, note.as_bytes());
 
+    // Seen as the bundle is loaded, before anything is built or served from
+    // it; the rest of the project opens.
     let mut engine = with_mock(&store);
-    let report = ensure(&mut engine);
-    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert_eq!(report.errors[0].bundle, "damaged");
-    assert!(
-        report.errors[0].reason.contains("document/bad.md"),
-        "{}",
-        report.errors[0].reason
-    );
-    assert_eq!(report.built, ["local", "vendor"], "the rest are indexed");
     let status = status_of(&mut engine);
     assert_eq!(names(&status), ["local", "vendor"]);
     assert_eq!(status.excluded.len(), 1);
     assert_eq!(status.excluded[0].name, "damaged");
+    assert!(
+        status.excluded[0].reason.contains("document/bad.md"),
+        "{}",
+        status.excluded[0].reason
+    );
+    let report = ensure(&mut engine);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.built, ["local", "vendor"], "the rest are indexed");
     assert!(!search(&mut engine, "Cargo lockfile build gotchas").is_empty());
 }
