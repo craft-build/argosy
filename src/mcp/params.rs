@@ -104,15 +104,18 @@ pub struct DeleteParams {
     pub expected_digest: Option<String>,
 }
 
-/// `read` parameters: one concept from any active argosy, optionally sliced
-/// to a line range.
+/// `read` parameters: one concept from any active argosy, whole or in part.
+///
+/// What comes back is the whole body, or exactly one of: a line range
+/// (`start_line`/`end_line`), a search hit's passage (`passage`), or a
+/// section (`section`). Passing more than one is an argument error.
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
 pub struct ReadParams {
     /// The project root to operate on.
     pub cwd: PathBuf,
     /// Bundle-relative concept path including a reserved-namespace prefix,
-    /// e.g. `memory/gotchas`.
-    pub path: String,
+    /// e.g. `memory/gotchas`. Required unless `passage` names the concept.
+    pub path: Option<String>,
     /// Argosy manifest name to read from; defaults to the local argosy.
     /// Unknown names error.
     pub argosy: Option<String>,
@@ -122,6 +125,52 @@ pub struct ReadParams {
     /// Last body line to return (1-based, inclusive; clamped to the body
     /// length); use a search hit's `end_line`.
     pub end_line: Option<u32>,
+    /// One search hit's `handle` (`argosy://…#<passage>@<digest>`): that
+    /// passage alone, as written. The handle names its concept, so `path`
+    /// may be left out. If the document changed since the search, the read
+    /// fails instead of returning a different passage: search again.
+    pub passage: Option<String>,
+    /// Passages before and after `passage` to include with it; the `lines`
+    /// range reports what came back.
+    pub neighbours: Option<u32>,
+    /// A heading path from `get_outline` or a hit's `heading_path`
+    /// (`Setup › Database`), or a heading text that is unique in the
+    /// document: everything under it, subsections included.
+    pub section: Option<String>,
+}
+
+/// `get_outline` parameters: a concept's headings, with no body.
+#[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+pub struct OutlineParams {
+    /// The project root to operate on.
+    pub cwd: PathBuf,
+    /// Bundle-relative concept path including a reserved-namespace prefix,
+    /// e.g. `memory/gotchas`.
+    pub path: String,
+    /// Argosy manifest name to read from; defaults to the local argosy.
+    /// Unknown names error.
+    pub argosy: Option<String>,
+}
+
+/// `edit_memory` parameters: replace one exact piece of text in a memory
+/// document.
+#[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+pub struct EditParams {
+    /// The project root to operate on.
+    pub cwd: PathBuf,
+    /// Bundle-relative memory path, e.g. `memory/gotchas`.
+    pub path: String,
+    /// The text to replace, exactly as the document holds it, frontmatter
+    /// excluded. It must occur exactly once in the body; include more of
+    /// the surrounding text when it does not.
+    pub old_text: String,
+    /// What replaces it. May be empty, to delete the text.
+    pub new_text: String,
+    /// The concept's `digest` as last read. When given, the edit is refused
+    /// with a conflict if the document changed since. When omitted, the
+    /// edit applies to the document as it stands: two agents changing
+    /// different parts of one note both succeed.
+    pub expected_digest: Option<String>,
 }
 
 /// Write parameters (`write_memory`, `write_rule`, `write_document`).

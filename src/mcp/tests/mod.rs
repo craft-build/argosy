@@ -3,6 +3,7 @@
 
 mod ask;
 mod conflicts;
+mod partial;
 mod promote;
 mod prompts;
 mod reports;

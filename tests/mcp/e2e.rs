@@ -142,6 +142,111 @@ async fn end_to_end_over_in_process_duplex() {
             .contains("# E2E")
     );
 
+    // A targeted edit replaces one exact piece of text without resending
+    // the document; the result is searchable at once, and a text that is
+    // not there is a tool error.
+    let edited = complete(
+        client
+            .call_tool_once(call(
+                "edit_memory",
+                serde_json::json!({
+                    "cwd": &cwd,
+                    "path": "memory/e2e-note",
+                    "old_text": "Body.",
+                    "new_text": "Body, edited in place.",
+                }),
+            ))
+            .await
+            .unwrap(),
+    );
+    let edited = structured(&edited);
+    assert_eq!(edited["action"], "updated");
+    assert_eq!(edited["indexed"], true, "the edit reconciled the index");
+    let missed = complete(
+        client
+            .call_tool_once(call(
+                "edit_memory",
+                serde_json::json!({
+                    "cwd": &cwd,
+                    "path": "memory/e2e-note",
+                    "old_text": "Body.",
+                    "new_text": "x",
+                }),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(missed.is_error, Some(true), "missing text is a tool error");
+
+    // A search hit's handle reads its passage back as written; an outline
+    // lists the headings with their lines, and a section read fetches one.
+    let found = complete(
+        client
+            .call_tool_once(call(
+                "search",
+                serde_json::json!({
+                    "cwd": &cwd,
+                    "query": "edited in place",
+                    "namespaces": ["memory"]
+                }),
+            ))
+            .await
+            .unwrap(),
+    );
+    let hit = structured(&found)["hits"].as_array().unwrap()[0].clone();
+    let handle = hit["handle"].as_str().expect("hits carry a handle");
+    assert!(
+        handle.starts_with("argosy://acme-billing/memory/e2e-note#"),
+        "{handle}"
+    );
+    let passage = complete(
+        client
+            .call_tool_once(call(
+                "read",
+                serde_json::json!({"cwd": &cwd, "passage": handle}),
+            ))
+            .await
+            .unwrap(),
+    );
+    let passage = structured(&passage);
+    assert_eq!(passage["uri"], "argosy://acme-billing/memory/e2e-note");
+    assert_eq!(passage["lines"]["start"], 1);
+    assert!(
+        passage["content"]
+            .as_str()
+            .unwrap()
+            .contains("edited in place."),
+        "{passage}"
+    );
+    let outline = complete(
+        client
+            .call_tool_once(call(
+                "get_outline",
+                serde_json::json!({"cwd": &cwd, "path": "memory/e2e-note"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    let outline = structured(&outline);
+    assert_eq!(outline["sections"][0]["heading_path"], "E2E", "{outline}");
+    assert_eq!(outline["sections"][0]["start_line"], 1);
+    assert_eq!(outline["sections"][0]["end_line"], outline["lines"]);
+    let section = complete(
+        client
+            .call_tool_once(call(
+                "read",
+                serde_json::json!({"cwd": &cwd, "path": "memory/e2e-note", "section": "E2E"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        structured(&section)["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("# E2E"),
+    );
+
     // Resources only serve the cwd project, so imports need `read`'s `argosy` selector.
     let imported_read = complete(
         client

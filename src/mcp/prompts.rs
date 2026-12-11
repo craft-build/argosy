@@ -26,7 +26,7 @@ Review the local argosy's memory and the recent conversation, then consolidate m
    - **Update**: if an entry is outdated or incomplete based on the recent conversation, rewrite it with current information.
    - **Delete**: if an entry is stale, wrong, or no longer relevant, delete it.
    - **Add**: if the recent conversation surfaced a non-obvious gotcha, decision, or pattern that is NOT yet in memory, add it as a new concise entry.
-5. Apply all changes with `write_memory` (full markdown with frontmatter — keep the entry's valid frontmatter; a missing or empty `type` is auto-filled as `type: Memory`) and `delete_memory`.
+5. Apply all changes with `write_memory` (full markdown with frontmatter — keep the entry's valid frontmatter; a missing or empty `type` is auto-filled as `type: Memory`) and `delete_memory`. For a fix to a sentence or two of an entry you have read, `edit_memory` replaces exactly that text under the project lock, so two passes editing different parts of one entry both succeed.
 
 ## Rules
 

@@ -11,7 +11,8 @@ use crate::bundle::Namespace;
 use crate::concept::{Concept, ConceptId};
 use crate::context::QualifiedConceptId;
 use crate::error::{Error, Result};
-use crate::index::{EmbeddingProvider, Filter, Query};
+use crate::index::{ChunkConfig, EmbeddingProvider, Filter, Query};
+use crate::index::{chunk, sections};
 use crate::local::{Deleted, Promotion, PromotionTarget, StoredArgosy, Written, file_path};
 use crate::store::{Digest, Expect, ProjectEngine};
 use crate::trust::{Origin, TrustPolicy};
@@ -27,13 +28,15 @@ use crate::decision::{
 #[cfg(feature = "decision")]
 use super::params::AskParams;
 use super::params::{
-    DeleteParams, GetSkillParams, ListSkillsParams, PromoteParams, PromoteTarget, ReadParams,
-    ReadPathParams, RulesParams, SearchParams, WriteParams, concept_id, parse_concept,
+    DeleteParams, EditParams, GetSkillParams, ListSkillsParams, OutlineParams, PromoteParams,
+    PromoteTarget, ReadParams, ReadPathParams, RulesParams, SearchParams, WriteParams, concept_id,
+    parse_concept,
 };
 use super::reports::{
-    ArgosyInfo, ArgosysReport, ConceptContent, ExcludedArgosy, LineRange, PromoteReport,
-    ResourceBody, ResourceDescriptor, SearchHitOut, SearchReport, SkillContent, SkillOut,
-    SkillsReport, UriContent, WriteReport, identity_meta, meta_with_writable,
+    ArgosyInfo, ArgosysReport, ConceptContent, ExcludedArgosy, LineRange, OutlineReport,
+    OutlineSection, PromoteReport, ResourceBody, ResourceDescriptor, SearchHitOut, SearchReport,
+    SkillContent, SkillOut, SkillsReport, UriContent, WriteReport, identity_meta,
+    meta_with_writable,
 };
 #[cfg(feature = "decision")]
 use super::reports::{AskReport, AskSelection};
@@ -223,16 +226,18 @@ impl<P: EmbeddingProvider> ProjectSession<P> {
     /// One index hit as the wire shape, tagged with its provenance and matched passage.
     ///
     /// A hit whose concept was deleted mid-flight keeps its index facets with the floor
-    /// trust tier rather than failing the whole search.
+    /// trust tier and no handle, rather than failing the whole search.
     fn hit_out(&self, opened: &Opened<'_>, hit: crate::index::SearchHit) -> SearchHitOut {
         let uri = hit.concept.to_uri();
         let argosy = hit.concept.argosy;
         let (kind, _) = Self::origin_of(opened, &argosy);
-        let trust = opened
-            .read_uri(&uri)
-            .ok()
-            .map(|c| self.verified_tier(opened, &argosy, &c))
-            .unwrap_or_else(|| UNVERIFIED.to_string());
+        let (trust, handle) = match opened.read_uri_with_digest(&uri) {
+            Ok((concept, digest)) => (
+                self.verified_tier(opened, &argosy, &concept),
+                Some(passage_handle(&uri, hit.chunk_ordinal, &digest)),
+            ),
+            Err(_) => (UNVERIFIED.to_string(), None),
+        };
         let source_commit = Self::source_commit(opened, &argosy);
         // Long passages must not blow up the tool result; the line range lets `read` expand.
         let passage = cap_chars(&hit.passage, MAX_PASSAGE_CHARS);
@@ -253,6 +258,7 @@ impl<P: EmbeddingProvider> ProjectSession<P> {
             start_line: hit.start_line,
             end_line: hit.end_line,
             passage,
+            handle,
             concept_type: hit.meta.concept_type,
             description: hit.meta.description,
             tags: hit.meta.tags,
@@ -588,30 +594,69 @@ impl<P: EmbeddingProvider> ProjectSession<P> {
 
     /// Direct read of a concept from any active argosy by bundle-relative path.
     ///
-    /// `start_line`/`end_line` slice the *body* (frontmatter excluded, 1-based); a ranged
-    /// read returns the body slice alone, tagged with the range it covers. The `digest`
-    /// is the whole document's, ranged or not.
+    /// The body comes back whole, or as exactly one of: a line range
+    /// (`start_line`/`end_line`, 1-based body lines, frontmatter excluded); a
+    /// search hit's passage (`passage`, with optional `neighbours`); or a
+    /// section (`section`). A partial read returns the body slice alone,
+    /// tagged with the range it covers. The `digest` is the whole document's,
+    /// partial or not.
+    ///
+    /// A passage is fetched by its handle, which pins the document's digest:
+    /// when the document changed since the search, the read fails with
+    /// [`Error::StaleHandle`] rather than returning whatever sits at those
+    /// lines now.
     pub fn read_concept(&self, params: ReadParams) -> Result<ConceptContent> {
-        let id = concept_id(&params.path)?;
-        let opened = self.opened()?;
-        let (name, kind) = match params.argosy.as_deref() {
-            None => (self.local_name()?, "local"),
-            Some(name) if opened.is_local(name) => (name.to_string(), "local"),
-            Some(name) if opened.argosy_named(name).is_some() => (name.to_string(), "imported"),
-            Some(name) => {
-                return Err(Error::UnknownArgosy {
-                    name: name.to_string(),
+        let modes = [
+            params.passage.is_some(),
+            params.section.is_some(),
+            params.start_line.is_some() || params.end_line.is_some(),
+        ];
+        if modes.iter().filter(|on| **on).count() > 1 {
+            return Err(Error::Validation {
+                reason: "`passage`, `section` and `start_line`/`end_line` each say what to \
+                         read; pass one of them, not several"
+                    .to_string(),
+            });
+        }
+        if let Some(handle) = &params.passage {
+            let (uri, ordinal, prefix) = parse_handle(handle)?;
+            if let Some(path) = params.path.as_deref()
+                && !uri.ends_with(&format!("/{path}"))
+            {
+                return Err(Error::Validation {
+                    reason: format!(
+                        "`path` `{path}` disagrees with the handle's `{uri}`; pass the handle \
+                         alone, or the path it names"
+                    ),
                 });
             }
+            return self.read_passage(&uri, ordinal, &prefix, params.neighbours);
+        }
+        let Some(path) = params.path.as_deref() else {
+            return Err(Error::Validation {
+                reason: "`path` is required unless `passage` names the concept".to_string(),
+            });
         };
-        let uri = format!("argosy://{name}/{}", params.path);
+        let id = concept_id(path)?;
+        let opened = self.opened()?;
+        let (name, kind) = self.read_target(&opened, params.argosy.as_deref())?;
+        let uri = format!("argosy://{name}/{path}");
         let (concept, digest) = opened.read_uri_with_digest(&uri)?;
         let trust = self.verified_tier(&opened, &name, &concept);
         let source_commit = Self::source_commit(&opened, &name);
         if kind == "local" {
             self.digests.borrow_mut().remember(file_path(&id), digest);
         }
-        let (raw, lines) = match slice_body(&concept, params.start_line, params.end_line)? {
+        let sliced = if let Some(wanted) = &params.section {
+            let found = sections::sections(concept.body());
+            let section = sections::find(&found, wanted)
+                .map_err(|miss| section_miss(&file_path(&id), wanted, &found, miss))?;
+            let (start, end) = sections::subtree(&found, section);
+            slice_body(&concept, Some(start), Some(end))?
+        } else {
+            slice_body(&concept, params.start_line, params.end_line)?
+        };
+        let (raw, lines) = match sliced {
             Some((slice, range)) => (slice, Some(range)),
             None => (concept.to_string(), None),
         };
@@ -630,6 +675,149 @@ impl<P: EmbeddingProvider> ProjectSession<P> {
             digest: digest.to_string(),
             content,
             lines,
+        })
+    }
+
+    /// One passage of the document `uri` names, by its ordinal under the
+    /// engine's chunking, with `neighbours` passages on each side; see
+    /// [`Self::read_concept`].
+    fn read_passage(
+        &self,
+        uri: &str,
+        ordinal: u32,
+        prefix: &str,
+        neighbours: Option<u32>,
+    ) -> Result<ConceptContent> {
+        let opened = self.opened()?;
+        let qid = QualifiedConceptId::from_uri(uri)?;
+        let (concept, digest) = opened.read_uri_with_digest(uri)?;
+        if !digest.to_string().starts_with(prefix) {
+            return Err(Error::StaleHandle {
+                uri: uri.to_string(),
+                expected: prefix.to_string(),
+                found: digest.to_string(),
+            });
+        }
+        let (kind, _) = Self::origin_of(&opened, &qid.argosy);
+        let name = qid.argosy.clone();
+        if kind == "local" {
+            self.digests
+                .borrow_mut()
+                .remember(file_path(&qid.id), digest);
+        }
+        let fallback = qid.id.as_str().rsplit('/').next().unwrap_or_default();
+        let chunks = chunk::chunk_concept(&concept, fallback, self.chunk_config());
+        let Some(at) = chunks.iter().position(|chunk| chunk.ordinal == ordinal) else {
+            return Err(Error::Validation {
+                reason: format!(
+                    "the handle names passage {ordinal}, but `{uri}` has {} under the current \
+                     chunking; search again",
+                    chunks.len()
+                ),
+            });
+        };
+        let around = neighbours.unwrap_or(0) as usize;
+        let first = at.saturating_sub(around);
+        let last = at.saturating_add(around).min(chunks.len() - 1);
+        let (slice, lines) = slice_body(
+            &concept,
+            Some(chunks[first].start_line),
+            Some(chunks[last].end_line),
+        )?
+        .expect("a located passage has lines");
+        let trust = self.verified_tier(&opened, &name, &concept);
+        let content = if kind == "imported" {
+            untrusted_wrap(uri, &name, &trust, &slice)
+        } else {
+            slice
+        };
+        Ok(ConceptContent {
+            uri: uri.to_string(),
+            argosy: name,
+            kind,
+            trust,
+            source_commit: Self::source_commit(&opened, &qid.argosy),
+            digest: digest.to_string(),
+            content,
+            lines: Some(lines),
+        })
+    }
+
+    /// A concept's headings: each section's breadcrumb, level, body line
+    /// range and size, in document order, with no body text. An imported
+    /// outline carries the same provenance tags as a read.
+    pub fn outline(&self, params: OutlineParams) -> Result<OutlineReport> {
+        let id = concept_id(&params.path)?;
+        let opened = self.opened()?;
+        let (name, kind) = self.read_target(&opened, params.argosy.as_deref())?;
+        let uri = format!("argosy://{name}/{}", params.path);
+        let (concept, digest) = opened.read_uri_with_digest(&uri)?;
+        if kind == "local" {
+            self.digests.borrow_mut().remember(file_path(&id), digest);
+        }
+        let body = concept.body();
+        let found = sections::sections(body);
+        Ok(OutlineReport {
+            uri,
+            argosy: name.clone(),
+            kind,
+            trust: self.verified_tier(&opened, &name, &concept),
+            source_commit: Self::source_commit(&opened, &name),
+            digest: digest.to_string(),
+            lines: body.lines().count() as u32,
+            bytes: body.len() as u64,
+            sections: found
+                .iter()
+                .map(|section| OutlineSection {
+                    heading_path: section.heading_path.clone(),
+                    level: section.level,
+                    start_line: section.start_line,
+                    end_line: section.end_line,
+                    bytes: section.bytes as u64,
+                })
+                .collect(),
+        })
+    }
+
+    /// Replaces the one occurrence of `old_text` in a memory document's
+    /// body with `new_text`, and indexes it.
+    ///
+    /// The replacement is computed under the project lock, against the
+    /// document as it stands, so two agents editing different parts of one
+    /// note both succeed; the text must occur exactly once, so an edit to a
+    /// passage another edit rewrote fails instead of landing in the wrong
+    /// place. An `expected_digest` the caller sends is enforced as for any
+    /// write; omitted, the match itself is the guard.
+    pub fn edit_memory(&mut self, params: EditParams) -> Result<WriteReport> {
+        let id = concept_id(&params.path)?;
+        let file = file_path(&id);
+        let expect = match params.expected_digest.as_deref() {
+            Some(text) => Expect::Is(parse_digest(text)?),
+            None => Expect::Any,
+        };
+        let written = match self
+            .local
+            .edit_memory(&id, &params.old_text, &params.new_text, expect)
+        {
+            Ok(written) => written,
+            Err(error @ Error::EditConflictGone { .. }) => {
+                self.digests.borrow_mut().forget(&file);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        self.digests
+            .borrow_mut()
+            .remember(written.path.clone(), written.digest);
+        let name = self.local_name()?;
+        let index_result = self.reindex(&name);
+        Ok(WriteReport {
+            action: "updated",
+            uri: format!("argosy://{name}/{}", params.path),
+            bytes: Some(written.bytes),
+            digest: Some(written.digest.to_string()),
+            indexed: index_result.is_ok(),
+            index_error: index_result.err(),
         })
     }
 
@@ -1054,6 +1242,104 @@ impl<P: EmbeddingProvider> ProjectSession<P> {
     fn local_name(&self) -> Result<String> {
         self.local.name()
     }
+
+    /// Which argosy a read names: its manifest name and kind. No name is
+    /// the local argosy; an unknown name errors rather than reading the
+    /// local one in its place.
+    fn read_target(
+        &self,
+        opened: &Opened<'_>,
+        argosy: Option<&str>,
+    ) -> Result<(String, &'static str)> {
+        match argosy {
+            None => Ok((self.local_name()?, "local")),
+            Some(name) if opened.is_local(name) => Ok((name.to_string(), "local")),
+            Some(name) if opened.argosy_named(name).is_some() => Ok((name.to_string(), "imported")),
+            Some(name) => Err(Error::UnknownArgosy {
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    /// The chunking the engine's segments are built with: what a hit's
+    /// `chunk_ordinal` counts.
+    fn chunk_config(&self) -> ChunkConfig {
+        self.engine.borrow().chunk_config()
+    }
+}
+
+/// Hex digits of the document digest a passage handle carries: enough to
+/// tell any edit apart from what was searched, at a glance.
+const HANDLE_DIGEST_CHARS: usize = 8;
+
+/// A search hit's passage handle: the concept's URI, the passage's ordinal
+/// and the start of the document's digest, `argosy://…/setup#3@9f1c0b7a`.
+pub(crate) fn passage_handle(uri: &str, ordinal: u32, digest: &Digest) -> String {
+    format!(
+        "{uri}#{ordinal}@{}",
+        digest
+            .to_string()
+            .chars()
+            .take(HANDLE_DIGEST_CHARS)
+            .collect::<String>()
+    )
+}
+
+/// Splits a passage handle into its URI, passage ordinal and digest prefix.
+fn parse_handle(handle: &str) -> Result<(String, u32, String)> {
+    let invalid = || Error::Validation {
+        reason: format!(
+            "`passage` must be a search hit's `handle` (`argosy://…#<passage>@<digest>`), \
+             got `{handle}`"
+        ),
+    };
+    let (uri, rest) = handle.rsplit_once('#').ok_or_else(invalid)?;
+    let (ordinal, prefix) = rest.rsplit_once('@').ok_or_else(invalid)?;
+    let lowercase_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !uri.starts_with("argosy://")
+        || ordinal.is_empty()
+        || !ordinal.bytes().all(|b| b.is_ascii_digit())
+        || prefix.is_empty()
+        || !prefix.bytes().all(lowercase_hex)
+    {
+        return Err(invalid());
+    }
+    let ordinal: u32 = ordinal.parse().map_err(|_| invalid())?;
+    Ok((uri.to_string(), ordinal, prefix.to_string()))
+}
+
+/// Why a section lookup missed, as the error a client can act on: every
+/// heading path the document has is named.
+fn section_miss(
+    path: &str,
+    wanted: &str,
+    found: &[sections::Section],
+    miss: sections::Miss,
+) -> Error {
+    let paths = || {
+        found
+            .iter()
+            .map(|section| format!("`{}`", section.heading_path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match miss {
+        sections::Miss::NotFound => Error::SectionNotFound {
+            path: path.to_string(),
+            wanted: wanted.to_string(),
+            available: if found.is_empty() {
+                "none; the body is empty".to_string()
+            } else {
+                paths()
+            },
+        },
+        sections::Miss::Ambiguous(count) => Error::SectionAmbiguous {
+            path: path.to_string(),
+            wanted: wanted.to_string(),
+            count,
+            available: paths(),
+        },
+    }
 }
 
 /// A bundle refused at open, as `argosy://_argosys` reports it.
@@ -1227,6 +1513,17 @@ impl<P: EmbeddingProvider> McpState<P> {
         self.session(&params.cwd)?.read_concept(params)
     }
 
+    /// The headings of one concept of the project named by `params.cwd`.
+    pub fn outline(&mut self, params: OutlineParams) -> Result<OutlineReport> {
+        self.session(&params.cwd)?.outline(params)
+    }
+
+    /// Replaces one exact piece of text in a memory document of the project
+    /// named by `params.cwd`.
+    pub fn edit_memory(&mut self, params: EditParams) -> Result<WriteReport> {
+        self.session(&params.cwd)?.edit_memory(params)
+    }
+
     /// Writes a memory concept to the local argosy of the project named by
     /// `params.cwd`.
     pub fn write_memory(&mut self, params: WriteParams) -> Result<WriteReport> {
@@ -1338,7 +1635,7 @@ pub(crate) fn cap_chars(text: &str, max: usize) -> String {
     }
     let mut out: String = text.chars().take(max).collect();
     out.push_str(
-        "\n… (passage truncated; use `read` with this hit's start_line/end_line to expand)",
+        "\n… (passage truncated; use `read` with this hit's `handle`, or its start_line/end_line, to expand)",
     );
     out
 }
@@ -1474,6 +1771,7 @@ mod tests {
             start_line: 1,
             end_line: 1,
             passage: String::new(),
+            handle: None,
             concept_type: Some("Styleguide Rule".to_string()),
             description: Some(description.to_string()),
             tags: Vec::new(),

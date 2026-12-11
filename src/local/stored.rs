@@ -20,7 +20,7 @@ use crate::store::{Digest, Edit, Expect, Pack, PackFile, Store, StoreError};
 
 use super::{
     Promotion, PromotionTarget, check_bundle_name, check_delete, file_path, initial_manifest,
-    prepare_write, promotion_draft, resolve_rel, unmet,
+    prepare_write, promotion_draft, replace_once, resolve_rel, unmet,
 };
 
 /// What an import left behind.
@@ -317,6 +317,62 @@ impl StoredArgosy {
             created: commit.value,
             ..written
         })
+    }
+
+    /// Replaces the one occurrence of `old_text` in the body of the memory
+    /// concept at `id` with `new_text`, reading and writing under the
+    /// project lock: the text is looked for in the version that is there
+    /// when the edit lands, so two sessions changing different parts of one
+    /// note both succeed, and the previous version stays in history.
+    ///
+    /// Fails when `old_text` is missing from the body or occurs there more
+    /// than once; `expect` is checked as for any write. There is no
+    /// directory counterpart: the edit is only safe under the lock.
+    pub fn edit_memory(
+        &self,
+        id: &ConceptId,
+        old_text: &str,
+        new_text: &str,
+        expect: Expect,
+    ) -> Result<Written> {
+        let rel = resolve_rel(&Namespace::Memory, id)?;
+        let path = file_path(id);
+        self.store
+            .commit_local::<_, Error>(&self.slug, |content| {
+                let found = content.digest(&path);
+                if let Some(err) = unmet(expect, id, found) {
+                    return Err(err);
+                }
+                let Some(bytes) = content.get(&path) else {
+                    return ConceptNotFoundSnafu { id: id.clone() }.fail();
+                };
+                let current = Concept::from_bytes(bytes, &rel)?;
+                let body = replace_once(&current, id, old_text, new_text)?;
+                let (_, edited) = prepare_write(
+                    &Namespace::Memory,
+                    id,
+                    &Concept::new(current.frontmatter().clone(), body)?,
+                )?;
+                let bytes = edited.to_string().into_bytes();
+                Ok((
+                    Written {
+                        digest: Digest::of(&bytes),
+                        bytes: bytes.len() as u64,
+                        path: path.clone(),
+                        created: false,
+                    },
+                    vec![Edit::Put {
+                        file: PackFile {
+                            path: path.clone(),
+                            bytes,
+                            executable: false,
+                        },
+                        expect,
+                    }],
+                ))
+            })
+            .map_err(conflict)
+            .map(|commit| commit.value)
     }
 
     /// Deletes the concept at `id` in `namespace`; see

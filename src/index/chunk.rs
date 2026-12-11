@@ -534,8 +534,9 @@ fn join_lines(lines: &[&str], start: usize, end: usize) -> String {
 }
 
 /// An ATX heading: 1–6 `#` after at most three spaces of indent; Setext
-/// headings are not recognized.
-fn heading(line: &str) -> Option<(u8, &str)> {
+/// headings are not recognized. Shared with [`super::sections`], so an
+/// outline and the passages it indexes agree on what a heading is.
+pub(super) fn heading(line: &str) -> Option<(u8, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
@@ -563,7 +564,7 @@ fn heading(line: &str) -> Option<(u8, &str)> {
     Some((level as u8, text))
 }
 
-fn is_fence(line: &str) -> bool {
+pub(super) fn is_fence(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }

@@ -81,6 +81,45 @@ pub enum Error {
     EditConflictGone { path: String },
 
     #[snafu(display(
+        "`{path}` does not contain the text to replace in its body; it may have changed since it \
+         was read — read it again"
+    ))]
+    EditTextNotFound { path: String },
+
+    #[snafu(display(
+        "the text to replace occurs {count} times in the body of `{path}`; include more of the \
+         surrounding text so it matches once"
+    ))]
+    EditTextAmbiguous { path: String, count: usize },
+
+    #[snafu(display(
+        "`{uri}` changed since it was searched (its handle names `{expected}`, the document is \
+         now `{found}`); search again for a fresh handle"
+    ))]
+    StaleHandle {
+        uri: String,
+        expected: String,
+        found: String,
+    },
+
+    #[snafu(display("`{path}` has no section `{wanted}`; its heading paths are: {available}"))]
+    SectionNotFound {
+        path: String,
+        wanted: String,
+        available: String,
+    },
+
+    #[snafu(display(
+        "`{wanted}` names {count} sections of `{path}` ({available}); use a full heading path"
+    ))]
+    SectionAmbiguous {
+        path: String,
+        wanted: String,
+        count: usize,
+        available: String,
+    },
+
+    #[snafu(display(
         "`argosy.md`, `index.md`, and `log.md` are reserved filenames and cannot be write targets"
     ))]
     ReservedFilename,

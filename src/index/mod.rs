@@ -12,6 +12,7 @@ use crate::hash::sha256_hex;
 
 pub mod chunk;
 pub mod eval;
+pub mod sections;
 
 pub use chunk::{Chunk, ChunkConfig};
 pub use eval::{EvalDataset, EvalQuery, EvalReport, QueryScore, ThresholdCheck, Thresholds};

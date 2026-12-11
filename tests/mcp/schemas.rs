@@ -13,12 +13,14 @@ fn write_tools_have_no_argosy_selector_in_their_schemas() {
         "read_memory",
         "read",
         "write_memory",
+        "edit_memory",
         "delete_memory",
         "write_rule",
         "delete_rule",
         "write_document",
         "delete_document",
         "promote",
+        "get_outline",
     ] {
         assert!(names.contains(&expected), "missing tool `{expected}`");
     }
@@ -41,13 +43,13 @@ fn write_tools_have_no_argosy_selector_in_their_schemas() {
     #[cfg(feature = "decision")]
     assert!(names.contains(&"ask"), "missing tool `ask`");
     #[cfg(all(feature = "code-tools", feature = "decision"))]
-    let expected_total = 25;
+    let expected_total = 27;
     #[cfg(all(feature = "code-tools", not(feature = "decision")))]
-    let expected_total = 24;
+    let expected_total = 26;
     #[cfg(all(not(feature = "code-tools"), feature = "decision"))]
-    let expected_total = 14;
+    let expected_total = 16;
     #[cfg(all(not(feature = "code-tools"), not(feature = "decision")))]
-    let expected_total = 13;
+    let expected_total = 15;
     assert_eq!(
         tools.len(),
         expected_total,
@@ -73,6 +75,7 @@ fn write_tools_have_no_argosy_selector_in_their_schemas() {
         }
         if [
             "write_memory",
+            "edit_memory",
             "delete_memory",
             "write_rule",
             "delete_rule",
@@ -87,12 +90,45 @@ fn write_tools_have_no_argosy_selector_in_their_schemas() {
                 "mutating tool `{}` must not take an argosy selector",
                 tool.name
             );
-        } else if matches!(tool.name.as_ref(), "search" | "read") {
+        } else if matches!(tool.name.as_ref(), "search" | "read" | "get_outline") {
             assert!(
                 props.contains_key("argosy"),
                 "{} scopes by argosy",
                 tool.name
             );
+        }
+        let required: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .map(|keys| keys.iter().filter_map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+        if tool.name == "read" {
+            for key in [
+                "path",
+                "argosy",
+                "start_line",
+                "end_line",
+                "passage",
+                "neighbours",
+                "section",
+            ] {
+                assert!(props.contains_key(key), "`read` takes `{key}`");
+            }
+            assert_eq!(
+                required,
+                ["cwd"],
+                "a passage handle names the concept, so `path` is optional"
+            );
+        }
+        if tool.name == "edit_memory" {
+            for key in ["path", "old_text", "new_text", "expected_digest"] {
+                assert!(props.contains_key(key), "`edit_memory` takes `{key}`");
+            }
+            assert_eq!(required, ["cwd", "path", "old_text", "new_text"]);
+        }
+        if tool.name == "get_outline" {
+            assert_eq!(required, ["cwd", "path"]);
         }
         assert!(
             tool.description.as_deref().is_some_and(|d| d.len() > 40),
@@ -128,12 +164,14 @@ fn toolsets_partition_the_advertised_tools() {
         "read_memory",
         "read",
         "write_memory",
+        "edit_memory",
         "delete_memory",
         "write_rule",
         "delete_rule",
         "write_document",
         "delete_document",
         "promote",
+        "get_outline",
     ] {
         assert!(
             names.contains(&expected.to_string()),
@@ -168,13 +206,13 @@ fn toolsets_partition_the_advertised_tools() {
     // Exact sizes per feature combination: the sets never overlap and
     // together cover the whole surface.
     #[cfg(all(feature = "code-tools", feature = "decision"))]
-    let (knowledge_n, review_n, code_n, all_n) = (14, 4, 7, 25);
+    let (knowledge_n, review_n, code_n, all_n) = (16, 4, 7, 27);
     #[cfg(all(feature = "code-tools", not(feature = "decision")))]
-    let (knowledge_n, review_n, code_n, all_n) = (13, 4, 7, 24);
+    let (knowledge_n, review_n, code_n, all_n) = (15, 4, 7, 26);
     #[cfg(all(not(feature = "code-tools"), feature = "decision"))]
-    let (knowledge_n, all_n) = (14, 14);
+    let (knowledge_n, all_n) = (16, 16);
     #[cfg(all(not(feature = "code-tools"), not(feature = "decision")))]
-    let (knowledge_n, all_n) = (13, 13);
+    let (knowledge_n, all_n) = (15, 15);
     assert_eq!(knowledge.len(), knowledge_n, "knowledge set: {names:?}");
     assert_eq!(all.len(), all_n);
     #[cfg(feature = "code-tools")]

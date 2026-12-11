@@ -252,10 +252,13 @@ fn read_defaults_to_local_and_reads_imported_by_name() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: None,
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert_eq!(local.argosy, "acme-billing");
@@ -268,10 +271,13 @@ fn read_defaults_to_local_and_reads_imported_by_name() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "skill/shared-audit".to_string(),
+            path: Some("skill/shared-audit".to_string()),
             argosy: Some("acme-shared".to_string()),
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert_eq!(imported.argosy, "acme-shared");
@@ -287,10 +293,13 @@ fn read_with_unknown_argosy_errors() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: Some("not-active".to_string()),
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap_err();
     assert!(matches!(err, Error::UnknownArgosy { .. }), "got {err:?}");
@@ -525,10 +534,13 @@ fn imported_reads_arrive_delimiter_wrapped() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "skill/shared-audit".to_string(),
+            path: Some("skill/shared-audit".to_string()),
             argosy: Some("acme-shared".to_string()),
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert_eq!(imported.kind, "imported");
@@ -550,10 +562,13 @@ fn imported_reads_arrive_delimiter_wrapped() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: None,
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert_eq!(local.kind, "local");
@@ -730,10 +745,13 @@ fn read_slices_the_body_by_line_range() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: None,
             start_line: None,
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert!(full.lines.is_none(), "an unranged read reports no range");
@@ -742,10 +760,13 @@ fn read_slices_the_body_by_line_range() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: None,
             start_line: Some(3),
             end_line: Some(4),
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     let lines = ranged.lines.expect("ranged read reports its slice");
@@ -771,10 +792,13 @@ fn read_slices_the_body_by_line_range() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "memory/gotchas".to_string(),
+            path: Some("memory/gotchas".to_string()),
             argosy: None,
             start_line: Some(4),
             end_line: None,
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert!(
@@ -788,10 +812,13 @@ fn read_rejects_invalid_line_ranges_with_actionable_errors() {
     let mut rig = rig();
     let base = |start, end| ReadParams {
         cwd: project(),
-        path: "memory/gotchas".to_string(),
+        path: Some("memory/gotchas".to_string()),
         argosy: None,
         start_line: start,
         end_line: end,
+        passage: None,
+        neighbours: None,
+        section: None,
     };
 
     let err = rig.state.read(base(Some(0), None)).unwrap_err();
@@ -819,7 +846,7 @@ fn a_long_passage_is_capped_with_an_expansion_hint() {
         capped.chars().count()
     );
     assert!(
-        capped.contains("use `read` with this hit's start_line/end_line"),
+        capped.contains("use `read` with this hit's `handle`"),
         "the hint names the expansion path: {capped}"
     );
     // A passage under the cap is untouched.
@@ -834,10 +861,13 @@ fn imported_ranged_reads_stay_delimiter_wrapped() {
         .state
         .read(ReadParams {
             cwd: project(),
-            path: "skill/shared-audit".to_string(),
+            path: Some("skill/shared-audit".to_string()),
             argosy: Some("acme-shared".to_string()),
             start_line: Some(1),
             end_line: Some(1),
+            passage: None,
+            neighbours: None,
+            section: None,
         })
         .unwrap();
     assert_eq!(ranged.kind, "imported");

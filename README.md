@@ -171,9 +171,16 @@ concepts in any active argosy (including
 read-only imports), skill listing with trust tiers, and write tools for the
 local argosy's `document/`, `memory/`, and `styleguide/` namespaces. `search`
 hits carry the matched passage: long concepts are chunked by heading, and each
-hit returns the passage text, its heading breadcrumb, and a 1-based body line
-range that `read` accepts (`start_line`/`end_line`) to widen without fetching
-the whole concept. `search_rules` hits
+hit returns the passage text, its heading breadcrumb, a 1-based body line
+range, and a `handle` that `read` accepts (`passage`) to fetch exactly that
+passage — optionally with its neighbours — refusing it as stale when the
+document changed since the search; the line range (`start_line`/`end_line`)
+widens without fetching the whole concept. `read` with `section` returns
+everything under a heading path, `get_outline` lists a document's headings with
+their line ranges and sizes before you commit to reading it, and
+`edit_memory` replaces one exact piece of text in a memory document under the
+project lock, so two agents editing different parts of one note both succeed.
+`search_rules` hits
 additionally carry the rule's `## Good` / `## Bad` sections and its
 `priority` (`error`/`warn`/`info`) when set, so a review sees the examples
 and their weight in one call. Writes

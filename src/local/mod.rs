@@ -15,8 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::bundle::{Argosy, Manifest, Namespace, Severity};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{
-    ConceptExistsSnafu, ConceptNotFoundSnafu, NamespaceContractViolationSnafu,
-    ReservedFilenameSnafu, Result, ValidationSnafu,
+    ConceptExistsSnafu, ConceptNotFoundSnafu, EditTextAmbiguousSnafu, EditTextNotFoundSnafu,
+    NamespaceContractViolationSnafu, ReservedFilenameSnafu, Result, ValidationSnafu,
 };
 use crate::store::{Digest, Expect};
 
@@ -226,6 +226,37 @@ fn prepare_write(
         return Err(err);
     }
     Ok((rel, concept))
+}
+
+/// The body of the concept at `id` with the one occurrence of `old` replaced
+/// by `new`: the rule behind a targeted edit, which every writer that
+/// applies one checks before it writes.
+///
+/// The frontmatter is not searched: it is structured, and a whole-concept
+/// write is the way to change it. `old` must occur exactly once, so the edit
+/// names one place even after another edit moved the text around it.
+fn replace_once(concept: &Concept, id: &ConceptId, old: &str, new: &str) -> Result<String> {
+    ensure!(
+        !old.is_empty(),
+        ValidationSnafu {
+            reason: "the text to replace must not be empty".to_string()
+        }
+    );
+    let count = concept.body().matches(old).count();
+    ensure!(
+        count > 0,
+        EditTextNotFoundSnafu {
+            path: id.to_string()
+        }
+    );
+    ensure!(
+        count == 1,
+        EditTextAmbiguousSnafu {
+            path: id.to_string(),
+            count,
+        }
+    );
+    Ok(concept.body().replacen(old, new, 1))
 }
 
 /// Whether the concept at `rel` in `namespace` may go: it must be `present`,

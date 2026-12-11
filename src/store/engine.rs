@@ -569,6 +569,12 @@ impl<P: EmbeddingProvider> ProjectEngine<P> {
         &self.slug
     }
 
+    /// The chunking every segment is built with: what a passage's ordinal
+    /// means, for a caller locating one in its document.
+    pub fn chunk_config(&self) -> ChunkConfig {
+        self.settings.chunk
+    }
+
     /// The bundles that did not open as argosys, and why, as the last
     /// refresh found them.
     pub fn excluded(&self) -> &[Excluded] {

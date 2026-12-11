@@ -362,6 +362,129 @@ fn an_expectation_is_checked_under_the_lock() {
     assert!(again.created);
 }
 
+/// A targeted edit is computed under the lock, against the version that is
+/// there: two handles changing different parts of one note both land, while
+/// an edit whose text is gone or ambiguous fails and writes nothing.
+#[test]
+fn edit_memory_replaces_once_under_the_lock_and_keeps_the_old_version() {
+    let fixture = fixture_copy("valid-acme-billing");
+    let (stored, scratch) = stored_of(fixture.path());
+    let other =
+        StoredArgosy::open(&Store::open(scratch.path().join("store")).unwrap(), "p").unwrap();
+
+    let note =
+        "---\ntype: Session Note\n---\n# Runbook\n\nRestart the cache.\n\nCheck the ledger.\n";
+    stored
+        .write_memory(
+            &id("memory/runbook"),
+            &note.parse().unwrap(),
+            Expect::Absent,
+        )
+        .unwrap();
+    let v1 = stored.digest("memory/runbook.md").unwrap().unwrap();
+
+    // Both read v1; each replaces a different sentence; both land, the
+    // second on top of the first.
+    let first = stored
+        .edit_memory(
+            &id("memory/runbook"),
+            "Restart the cache.",
+            "Flush the cache.",
+            Expect::Any,
+        )
+        .unwrap();
+    assert!(!first.created);
+    assert_eq!(first.path, "memory/runbook.md");
+    assert_eq!(
+        first.digest,
+        Digest::of(
+            b"---\ntype: Session Note\n---\n# Runbook\n\nFlush the cache.\n\nCheck the ledger.\n"
+        )
+    );
+    let second = other
+        .edit_memory(
+            &id("memory/runbook"),
+            "Check the ledger.",
+            "Reconcile the ledger.",
+            Expect::Any,
+        )
+        .unwrap();
+    let v2 = stored.digest("memory/runbook.md").unwrap().unwrap();
+    assert_eq!(second.digest, v2);
+    assert_eq!(
+        stored.read("memory/runbook.md").unwrap().unwrap(),
+        b"---\ntype: Session Note\n---\n# Runbook\n\nFlush the cache.\n\nReconcile the ledger.\n"
+            .to_vec(),
+        "frontmatter and the rest of the body untouched"
+    );
+
+    // The text is not there any more: nothing is written.
+    let err = stored
+        .edit_memory(
+            &id("memory/runbook"),
+            "Restart the cache.",
+            "x",
+            Expect::Any,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::EditTextNotFound { ref path } if path == "memory/runbook"),
+        "got {err:?}"
+    );
+    // It is there twice: the edit would not name one place.
+    let err = other
+        .edit_memory(&id("memory/runbook"), "the", "a", Expect::Any)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::EditTextAmbiguous { count: 2, .. }),
+        "got {err:?}"
+    );
+    // Empty, or outside memory: refused before the lock.
+    let err = stored
+        .edit_memory(&id("memory/runbook"), "", "x", Expect::Any)
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation { .. }), "got {err:?}");
+    let err = stored
+        .edit_memory(&id("document/runbook"), "the", "a", Expect::Any)
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation { .. }), "got {err:?}");
+    assert_eq!(stored.digest("memory/runbook.md").unwrap(), Some(v2));
+
+    // A missing note, and an explicit expectation that is stale.
+    let err = stored
+        .edit_memory(&id("memory/never-there"), "the", "a", Expect::Any)
+        .unwrap_err();
+    assert!(matches!(err, Error::ConceptNotFound { .. }), "got {err:?}");
+    let err = other
+        .edit_memory(&id("memory/runbook"), "the", "a", Expect::Is(v1))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::EditConflict { ref found, .. } if *found == v2),
+        "got {err:?}"
+    );
+
+    // The versions before each edit are in history, newest first.
+    let history = stored.store().history("p").unwrap();
+    let versions: Vec<Vec<u8>> = history
+        .iter()
+        .filter_map(|kept| {
+            stored
+                .store()
+                .read_version("p", kept.version.pack, "memory/runbook.md")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            b"---\ntype: Session Note\n---\n# Runbook\n\nFlush the cache.\n\nCheck the ledger.\n"
+                .to_vec(),
+            note.as_bytes().to_vec(),
+        ],
+        "the version before each edit, newest first"
+    );
+}
+
 #[test]
 fn promote_refuses_a_target_another_session_created_first() {
     let fixture = fixture_copy("valid-acme-billing");

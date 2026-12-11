@@ -71,6 +71,7 @@ fn search_hit_with_empty_facets_matches_output_schema() {
         start_line: 1,
         end_line: 1,
         passage: String::new(),
+        handle: None,
         concept_type: None,
         description: None,
         tags: Vec::new(),

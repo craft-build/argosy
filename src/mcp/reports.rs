@@ -31,6 +31,14 @@ pub struct SearchHitOut {
     /// The matched passage: title/section prefix plus the passage text.
     /// Imported passages arrive `<untrusted-content …>`-wrapped.
     pub passage: String,
+    /// The passage's handle, `uri#<chunk_ordinal>@<digest prefix>`: pass it
+    /// as `read`'s `passage` to fetch this passage as written, optionally
+    /// with its neighbours. The digest prefix is checked first, so a
+    /// document changed since the search fails the read instead of
+    /// returning a different passage. Absent when the hit's document is no
+    /// longer readable, so there is nothing to fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     /// Frontmatter `type`, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concept_type: Option<String>,
@@ -193,6 +201,51 @@ pub struct LineRange {
     pub start: u32,
     /// Last line.
     pub end: u32,
+}
+
+/// The `get_outline` tool outcome: a concept's headings, each with the body
+/// lines and bytes it holds, and no body text.
+#[derive(Debug, Clone, Serialize, rmcp::schemars::JsonSchema)]
+pub struct OutlineReport {
+    /// The concept's `argosy://` URI.
+    pub uri: String,
+    /// Origin argosy manifest name.
+    pub argosy: String,
+    /// `"local"` (writable) or `"imported"` (read-only).
+    pub kind: &'static str,
+    /// The concept's effective OKF trust tier.
+    pub trust: String,
+    /// Git commit of the import's checkout at session open, when it resolves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    /// SHA-256 of the whole stored file. Pass it back as `expected_digest`
+    /// on a write or delete without overwriting a concurrent edit.
+    pub digest: String,
+    /// The body's line count (frontmatter excluded).
+    pub lines: u32,
+    /// The body's size in bytes as written.
+    pub bytes: u64,
+    /// The sections in document order. They tile the body: each runs from
+    /// its heading to the line before the next one, and the last to the
+    /// body's end, so joining them gives every line exactly once.
+    pub sections: Vec<OutlineSection>,
+}
+
+/// One section of an [`OutlineReport`].
+#[derive(Debug, Clone, Serialize, rmcp::schemars::JsonSchema)]
+pub struct OutlineSection {
+    /// The heading's breadcrumb, `Setup › Database`; empty for the prose
+    /// before the first heading.
+    pub heading_path: String,
+    /// The heading's level, 1–6; `0` for the prose before the first heading.
+    pub level: u8,
+    /// First body line (frontmatter excluded).
+    pub start_line: u32,
+    /// Last body line, inclusive: the line before the next heading of any
+    /// level, or the body's last.
+    pub end_line: u32,
+    /// The section's size in bytes as written, line terminators included.
+    pub bytes: u64,
 }
 
 /// A mutating tool's machine-readable summary: what changed and where.

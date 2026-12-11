@@ -230,7 +230,7 @@ Global bundles migrate once, under the shared lock. Their old checkouts stay whe
 |---|---|
 | `read` with `passage` | Returns one passage by the handle a search hit carries, optionally with neighbours |
 | `read` with `section` | Returns everything under a heading path |
-| `outline` | Returns headings with line ranges and sizes, no body |
+| `get_outline` | Returns headings with line ranges and sizes, no body. Not `outline`: the code tools already ship one |
 | `edit_memory` | Replaces one exact piece of text in a memory document |
 
 - Search hits gain a handle containing the start of the document's digest. If the document has changed, the server says so instead of returning a different passage.
