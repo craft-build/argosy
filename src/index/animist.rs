@@ -691,8 +691,8 @@ pub struct AnimistProvider {
     query_instruction: Option<&'static str>,
     query_prefix: Option<String>,
     document_prefix: Option<String>,
-    /// Remote vectors are L2-normalized here: vec0 ranks by L2 distance, and
-    /// unit vectors make that order coincide with cosine order.
+    /// Remote vectors are L2-normalized here: search is a dot product, which
+    /// over unit vectors is the cosine.
     normalize: bool,
 }
 

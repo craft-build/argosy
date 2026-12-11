@@ -259,8 +259,8 @@ fn update_summary_line(plan: &argosy::pull::UpdatePlan) -> String {
     )
 }
 
-/// Asks on the terminal whether the pin should move; reads one line.
-fn confirm_pin_move() -> Result<bool> {
+/// Asks a yes-or-no question on the terminal; reads one line.
+fn confirm() -> Result<bool> {
     let mut stdin = std::io::stdin().lock();
     let mut answer = String::new();
     let read = std::io::BufRead::read_line(&mut stdin, &mut answer).map_err(|source| {
@@ -382,7 +382,7 @@ fn update_apply(
         }
         eprint!("move the pin? [y/N] ");
         std::io::stderr().flush().ok();
-        if !confirm_pin_move()? {
+        if !confirm()? {
             out.note("left as-is; nothing was changed");
             return Ok(ExitCode::SUCCESS);
         }
@@ -969,6 +969,115 @@ pub(super) fn cmd_catalog(out: &Output, config: &Config, args: &CatalogArgs) -> 
         out.note(&format!("wrote catalog to {}", path.display()));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `bytes` in the largest of B, KiB, MiB and GiB that keeps it under 1,024.
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+/// Lists what earlier versions left under the state directory and deletes it
+/// once the person at the terminal says so, or `--yes` says so for them.
+/// Nothing is deleted that was not listed; with no terminal to ask and no
+/// `--yes`, nothing is deleted at all.
+pub(super) fn cmd_cleanup(out: &Output, args: &CleanupArgs) -> Result<ExitCode> {
+    use argosy::store::cleanup::{Leftover, leftovers, remove};
+
+    let state = argosy::pull::state_dir()?;
+    let found = leftovers(&state)?;
+    if !out.json {
+        if found.is_empty() {
+            out.note("nothing to clean up");
+            return Ok(ExitCode::SUCCESS);
+        }
+        out.note(&format!("under {}:", state.display()));
+        for leftover in &found {
+            out.note(&format!(
+                "  {:>9}  {}  ({}, project `{}`)",
+                size(leftover.bytes),
+                leftover.path.display(),
+                leftover.kind.describe(),
+                leftover.project
+            ));
+        }
+        let total: u64 = found.iter().map(|leftover| leftover.bytes).sum();
+        out.note(&format!(
+            "{} thing(s), {} in total",
+            found.len(),
+            size(total)
+        ));
+    }
+
+    // `(what happened, whether nobody could be asked)`.
+    let (removal, unasked) = if args.yes {
+        (Some(remove(&found)), false)
+    } else if !std::io::stdin().is_terminal() {
+        (None, true)
+    } else {
+        eprint!("delete these? [y/N] ");
+        std::io::stderr().flush().ok();
+        (confirm()?.then(|| remove(&found)), false)
+    };
+    let outcome = removal.clone().unwrap_or_default();
+    for (_, why) in &outcome.failed {
+        out.warn(&format!("could not delete {why}"));
+    }
+    if unasked && !found.is_empty() {
+        out.info("nothing was deleted: run again with `--yes` to delete these");
+    }
+    if out.json {
+        let listed = |leftovers: &[Leftover]| {
+            leftovers
+                .iter()
+                .map(|leftover| {
+                    serde_json::json!({
+                        "kind": leftover.kind,
+                        "path": leftover.path,
+                        "project": leftover.project,
+                        "bytes": leftover.bytes,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        out.json(&serde_json::json!({
+            "state_dir": state,
+            "leftovers": listed(&found),
+            "deleted": listed(&outcome.removed),
+            "failed": outcome.failed.iter().map(|(leftover, why)| serde_json::json!({
+                "path": leftover.path,
+                "reason": why,
+            })).collect::<Vec<_>>(),
+            "freed_bytes": outcome.freed,
+        }))?;
+    } else {
+        match (&removal, found.is_empty()) {
+            (Some(_), _) => out.note(&format!(
+                "deleted {} thing(s), {} freed",
+                outcome.removed.len(),
+                size(outcome.freed)
+            )),
+            (None, false) if !unasked => out.note("nothing was deleted"),
+            (None, _) => {}
+        }
+    }
+    Ok(if outcome.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 pub(super) fn cmd_agent(out: &Output, args: &AgentArgs) -> Result<ExitCode> {
@@ -1728,12 +1837,11 @@ pub(super) fn cmd_config(out: &Output, _args: &ConfigArgs, config: &Config) -> R
             config.output.quiet, config.output.json
         ));
         out.note(&format!(
-            "paths: embed_cache_dir={}, index_db_name={}",
+            "paths: embed_cache_dir={}",
             config
                 .embed_cache_dir()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<default>".to_string()),
-            config.index_db_name()
+                .unwrap_or_else(|| "<default>".to_string())
         ));
         out.note(&format!(
             "pull: default_global={}",

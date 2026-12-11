@@ -23,9 +23,8 @@ resolved configuration and where it was loaded from.
 ## paths
 
 - `paths.embed_cache_dir` — where the ~90 MB model cache lives (default
-  `~/.cache/argosy-embeddings`).
-- `paths.index_db_name` — the index file name inside the project slot
-  (default `index.db`).
+  `~/.cache/argosy-embeddings`). The index itself lives in the store under
+  the state dir and has no configurable location.
 
 ## output, pull, package, catalog, code_tools
 

@@ -191,13 +191,6 @@ pub enum Error {
     #[snafu(display("store error: {source}"))]
     Store { source: crate::store::StoreError },
 
-    #[cfg(feature = "default-index")]
-    #[snafu(display("SQLite index operation failed at `{}`: {source}", path.display()))]
-    Sqlite {
-        path: PathBuf,
-        source: rusqlite::Error,
-    },
-
     #[cfg(feature = "code-tools")]
     #[snafu(display("review operation failed while {operation}: {source}"))]
     ReviewIo {

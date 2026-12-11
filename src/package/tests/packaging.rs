@@ -96,39 +96,6 @@ fn include_index_ships_the_argosy_cache_dir() {
     assert_eq!(report.files_copied, 5);
 }
 
-#[cfg(feature = "default-index")]
-#[test]
-fn include_index_packages_a_checkpointed_snapshot_of_a_live_database() {
-    use crate::index::VectorStore;
-    use crate::index::sqlite::SqliteVecStore;
-
-    let dir = TempDir::new().unwrap();
-    let root = fixture_argosy(&dir);
-    // A live writer leaves committed-but-uncheckpointed WAL content; the
-    // fixture placeholder is not a real database, so start fresh.
-    fs::remove_file(root.join(".argosy/index.db")).unwrap();
-    let mut store = SqliteVecStore::open(root.join(".argosy/index.db")).unwrap();
-    store.set_model_id("mock-embedder@1").unwrap();
-    assert!(root.join(".argosy/index.db-wal").exists());
-
-    let dest = dir.path().join("out");
-    let argosy = Argosy::open(&root).unwrap();
-    let opts = PackageOptions {
-        include_index: true,
-        format: PackageFormat::Directory,
-    };
-    package(&argosy, &dest, &opts).unwrap();
-    drop(store);
-
-    // The sidecars are excluded: the main file alone carries the checkpointed state.
-    assert!(dest.join(".argosy/index.db").is_file());
-    assert!(!dest.join(".argosy/index.db-wal").exists());
-    assert!(!dest.join(".argosy/index.db-shm").exists());
-    let copied = SqliteVecStore::open_read_only(dest.join(".argosy/index.db")).unwrap();
-    assert_eq!(copied.model_id(), Some("mock-embedder@1"));
-    validate_integrity(&dest).unwrap();
-}
-
 #[test]
 fn package_refuses_a_destination_inside_the_source() {
     let dir = TempDir::new().unwrap();

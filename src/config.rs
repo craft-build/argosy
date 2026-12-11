@@ -9,7 +9,6 @@
 //! }
 //! paths {
 //!     embed_cache_dir = "~/.cache/argosy-embeddings"
-//!     index_db_name = "index.db"
 //! }
 //! pull {
 //!     default_global = false
@@ -174,9 +173,25 @@ pub struct PathsConfig {
     /// Where the embedding model weights are cached; same effect as
     /// `$ARGOSY_EMBED_CACHE_DIR`.
     pub embed_cache_dir: Option<PathBuf>,
-    /// No effect: the index is kept in the store since the cutover. Accepted
-    /// so an existing configuration still loads; removed in a coming release.
-    pub index_db_name: Option<String>,
+    /// Whether the configuration names `paths.index_db_name`. The key has
+    /// had no effect since the index moved into the store; it is accepted,
+    /// whatever its value, so an existing configuration still loads, and
+    /// [`Config::warnings`] says so.
+    #[serde(
+        rename = "index_db_name",
+        default,
+        skip_serializing,
+        deserialize_with = "present"
+    )]
+    index_db_name: bool,
+}
+
+/// Records that a key is present without reading its value.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(true)
 }
 
 /// Defaults for `argosy pull`.
@@ -928,19 +943,6 @@ impl Config {
                     .to_string(),
             });
         }
-        if let Some(name) = &self.paths.index_db_name
-            && (name.is_empty()
-                || name.contains('/')
-                || name.contains('\\')
-                || name == "."
-                || name == "..")
-        {
-            return Err(crate::error::Error::Validation {
-                reason: format!(
-                    "configuration: paths.index_db_name must be a plain file name, not `{name}`"
-                ),
-            });
-        }
         #[cfg(feature = "default-index")]
         self.validate_embedding()?;
         #[cfg(feature = "mcp")]
@@ -1118,9 +1120,18 @@ impl Config {
         self.paths.embed_cache_dir.as_deref().and_then(expand_home)
     }
 
-    /// The index file name (default `index.db`).
-    pub fn index_db_name(&self) -> &str {
-        self.paths.index_db_name.as_deref().unwrap_or("index.db")
+    /// What the configuration says that has no effect: each names a key an
+    /// earlier release read. The command line prints each as a warning.
+    pub fn warnings(&self) -> Vec<String> {
+        self.paths
+            .index_db_name
+            .then(|| {
+                "paths.index_db_name has no effect: the index is kept in the store, under the \
+                 state directory; remove the key"
+                    .to_string()
+            })
+            .into_iter()
+            .collect()
     }
 
     /// The per-passage token budget (`index.chunk_max_tokens`).
@@ -1233,7 +1244,6 @@ mod tests {
             r#"
             paths {
                 embed_cache_dir = "~/.cache/custom-embeds"
-                index_db_name = "my.index.db"
             }
             index { default_k = 12
                 mcp_default_k = 20
@@ -1248,7 +1258,7 @@ mod tests {
             config.embed_cache_dir(),
             Some(home().unwrap().join(".cache/custom-embeds"))
         );
-        assert_eq!(config.index_db_name(), "my.index.db");
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
         assert_eq!(config.index.default_k, 12);
         assert_eq!(config.index.mcp_default_k, 20);
         assert_eq!(config.index.chunk_max_tokens, 128);
@@ -1404,10 +1414,30 @@ mod tests {
     }
 
     #[test]
-    fn path_like_index_db_name_is_rejected() {
-        let mut config = Config::default();
-        config.paths.index_db_name = Some("nested/index.db".into());
-        assert!(config.validate().is_err());
+    fn index_db_name_is_accepted_whatever_it_says_and_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("argosy");
+        write(
+            &root.join("argosy.bml"),
+            "paths { embed_cache_dir = \"~/.cache/x\"  index_db_name = \"nested/index.db\" }",
+        );
+        let config = load(&root);
+        // Still the cache it names, and nothing else from the key.
+        assert_eq!(
+            config.embed_cache_dir(),
+            Some(home().unwrap().join(".cache/x"))
+        );
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("paths.index_db_name"), "{warnings:?}");
+        // The key is gone from the serialized configuration, and a
+        // configuration without it has nothing to say.
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("index_db_name")
+        );
+        assert!(Config::default().warnings().is_empty());
     }
 
     #[cfg(feature = "default-index")]

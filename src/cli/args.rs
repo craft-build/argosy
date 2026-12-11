@@ -285,6 +285,18 @@ pub(super) struct HistoryArgs {}
 #[derive(Args)]
 pub(super) struct ConfigArgs {}
 
+/// Delete what earlier versions left under the state directory and nothing
+/// reads any more: the local bundle directories the migration renamed aside
+/// (`default.pre-store`) and the SQLite `index.db` files. Lists what it
+/// found first; with a terminal, asks before deleting any of it, and
+/// without one deletes nothing unless `--yes` is passed.
+#[derive(Args)]
+pub(super) struct CleanupArgs {
+    /// Delete without asking.
+    #[arg(long)]
+    pub(super) yes: bool,
+}
+
 /// Generate the global catalog of every project the store holds under the
 /// argosy state dir (read-only; regenerate rather than hand-edit).
 #[derive(Args)]

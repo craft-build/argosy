@@ -10,8 +10,8 @@ use snafu::ensure;
 use crate::bundle::{Argosy, Namespace};
 use crate::concept::{Concept, ConceptId};
 use crate::error::{
-    ConceptNotFoundSnafu, DuplicateArgosyNameSnafu, InvalidUriSnafu, NotAnArgosySnafu, Result,
-    UnknownArgosySnafu, ValidationSnafu,
+    ConceptNotFoundSnafu, DuplicateArgosyNameSnafu, InvalidUriSnafu, Result, UnknownArgosySnafu,
+    ValidationSnafu,
 };
 use crate::local::LocalArgosy;
 use crate::skill::Skill;
@@ -158,8 +158,7 @@ pub struct RuleListing {
 /// the excluded content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcludedImport {
-    /// Best-effort identity of the refused checkout: its directory name
-    /// (a state-dir checkout is named after the `argosy pull`).
+    /// Best-effort identity of the refused import: its directory name.
     pub name: String,
     /// Why it was refused: the `{:#}` chain of the integrity error.
     pub reason: String,
@@ -193,11 +192,13 @@ impl ProjectContext {
         let mut excluded = Vec::new();
         let mut import_commits = HashMap::new();
         for path in imported_paths {
-            // Books without a stamp (pre-stamp checkouts, hosts pointing
-            // at arbitrary trees) keep the standing rule: a present
-            // sidecar is verified, an absent one was never packaged (a
-            // trust/tier question, see [`crate::trust`]).
-            if let Err(reason) = crate::pull::verify_import_integrity(&path) {
+            // A present integrity sidecar is verified; an absent one means
+            // the book was never packaged (a trust/tier question, see
+            // [`crate::trust`]).
+            if crate::package::sidecar_is_regular_file(&path)
+                && let Err(error) = crate::package::validate_integrity(&path)
+            {
+                let reason = format!("{error:#}");
                 excluded.push(ExcludedImport {
                     name: checkout_label(&path),
                     reason,
@@ -242,45 +243,6 @@ impl ProjectContext {
     /// any `memory/` directory they happen to contain.
     pub fn local(&self) -> &LocalArgosy {
         &self.local
-    }
-
-    /// Opens the standard argosy set of a project: the local bundle, the
-    /// project's pulled checkouts ([`crate::pull::project_argosy_dir`]),
-    /// then the global store.
-    pub fn open_project(project_root: impl AsRef<Path>) -> Result<Self> {
-        let state = crate::pull::state_dir()?;
-        Self::open_project_with_state(project_root, &state)
-    }
-
-    /// [`Self::open_project`] with an explicit state root, so hosts and
-    /// tests inject a tempdir instead of touching `~/.local/state`.
-    pub fn open_project_with_state(
-        project_root: impl AsRef<Path>,
-        state_root: &Path,
-    ) -> Result<Self> {
-        let project_dir = crate::pull::project_argosy_dir_at(state_root, project_root);
-        let mut imported = Vec::new();
-        collect_checkouts(
-            &project_dir,
-            Some(crate::pull::LOCAL_ARGOSY_NAME),
-            &mut imported,
-        );
-        collect_checkouts(&state_root.join("global"), None, &mut imported);
-
-        let local = project_dir.join(crate::pull::LOCAL_ARGOSY_NAME);
-        ensure!(
-            local.join("argosy.md").is_file(),
-            NotAnArgosySnafu {
-                path: local.clone(),
-                reason: format!(
-                    "no local `{}` argosy for this project under {} — run `argosy init` in \
-                     the project root (argosys live in the state dir, outside the project tree)",
-                    crate::pull::LOCAL_ARGOSY_NAME,
-                    project_dir.display()
-                )
-            }
-        );
-        Self::open(local, imported)
     }
 
     /// The imported argosys, read-only, in registration (precedence) order.
@@ -555,31 +517,6 @@ fn checkout_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
-}
-
-/// Appends the bundle checkouts directly under `dir`: every subdirectory
-/// holding `argosy.md`, sorted for deterministic precedence, never
-/// following symlinks. `skip` excludes one checkout name. A missing or
-/// unreadable `dir` means "no argosies here", not an error.
-fn collect_checkouts(dir: &Path, skip: Option<&str>, out: &mut Vec<PathBuf>) {
-    let Ok(mut entries) = std::fs::read_dir(dir).map(|rd| rd.flatten().collect::<Vec<_>>()) else {
-        return;
-    };
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name();
-        if skip.is_some_and(|skip| name == skip) {
-            continue;
-        }
-        let Ok(ty) = entry.file_type() else { continue };
-        if !ty.is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if path.join("argosy.md").is_file() {
-            out.push(path);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -29,11 +29,6 @@ paths {
     # $ARGOSY_EMBED_CACHE_DIR, which wins when both are set. Default:
     # $XDG_CACHE_HOME/argosy/embeddings (or ~/.cache/argosy/embeddings).
     # embed_cache_dir = "~/.cache/argosy-embeddings"
-
-    # No effect any more: the index is kept in the store under the state
-    # directory. Accepted so an existing configuration still loads, and
-    # removed in a coming release.
-    # index_db_name = "index.db"
 }
 
 pull {

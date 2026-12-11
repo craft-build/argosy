@@ -46,6 +46,7 @@ enum Command {
     Index(IndexArgs),
     Convert(ConvertArgs),
     Catalog(CatalogArgs),
+    Cleanup(CleanupArgs),
     Agent(AgentArgs),
     Mcp(McpArgs),
     Config(ConfigArgs),
@@ -124,6 +125,7 @@ fn cmd_result(out: &Output, config: &Config, command: &Command) -> Result<ExitCo
         Command::Index(args) => cmd_index(out, config, args),
         Command::Convert(args) => cmd_convert(out, config, args),
         Command::Catalog(args) => cmd_catalog(out, config, args),
+        Command::Cleanup(args) => cmd_cleanup(out, args),
         Command::Agent(args) => cmd_agent(out, args),
         Command::Mcp(args) => cmd_mcp(out, config, args),
         Command::Config(args) => cmd_config(out, args, config),
@@ -146,6 +148,9 @@ pub fn run() -> ExitCode {
         json: cli.json.unwrap_or(config.output.json),
         quiet: cli.quiet.unwrap_or(config.output.quiet),
     };
+    for warning in config.warnings() {
+        out.warn(&warning);
+    }
     match cmd_result(&out, &config, &cli.command) {
         Ok(code) => code,
         Err(error) => {

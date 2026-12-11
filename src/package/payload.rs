@@ -74,8 +74,8 @@ pub(super) fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> 
         } else if ty.is_file() || ty.is_symlink() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            // SQLite WAL/SHM sidecars never enter the payload: the index is
-            // checkpointed first, so the main file alone carries full state.
+            // A bundle that still carries an old SQLite index ships its main
+            // file alone: the WAL/SHM sidecars beside it are not content.
             if name.ends_with("-wal") || name.ends_with("-shm") {
                 continue;
             }

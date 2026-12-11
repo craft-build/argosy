@@ -1,53 +1,61 @@
-//! The SQLite and store paths side by side: the same corpus in both, and every
-//! query, filter and `k` must give the same hits and scores. The store's side is
-//! the project engine, end to end: its segments, both legs, its hit mapping and
-//! the fusion. Runs only with `default-index`, where SQLite is compiled in.
+//! The search legs against what SQLite returned for the same corpora,
+//! recorded in `tests/fixtures/search/` before `index/sqlite` was removed, so
+//! the rankings stay pinned without it: every leg's full ranking on every
+//! corpus, as a digest of its order with each run of tied scores sorted by
+//! key; each leg's top ten with its scores; how many passages each filter
+//! passes and each query matches; and FTS5's `unicode61` vocabulary for
+//! every BMP code point.
+//!
+//! `<corpus>.jsonl` holds one JSON record per line: `rec: corpus` (the local
+//! bundle's name and its passage count), `filter` (how many passages the
+//! filter with that index passes), `query` (the text of each matrix query),
+//! one `case` per query and filter (the lexical leg's size at every depth,
+//! and for the unfiltered case whether the query embeds to the zero vector,
+//! the digests and the top ten), and `word` (each single-word query's
+//! lexical digest and size). A key is `<argosy>/<concept id>#<ordinal>`. A
+//! cosine is compared to within 1e-5 and a BM25 score to within 1e-6
+//! relative: SQLite's carry float noise where the store's are exact.
+//!
+//! What no recording can pin is checked against the engine's own legs: that
+//! a small `k` gives a prefix of the full ranking, that a filter leaves hits
+//! out without reordering or rescoring the rest, and that a search is the
+//! fusion of its two legs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use tempfile::TempDir;
 
 use super::engine::{SLUG, put_all};
 use super::*;
 use crate::bundle::{Argosy, Namespace};
 use crate::context::ProjectContext;
-use crate::index::chunk;
-use crate::index::sqlite::SqliteVecStore;
 use crate::index::tests::{MockEmbedder, fixture, make_argosy};
 use crate::index::{
-    EmbeddingProvider, EvalDataset, EvalReport, Filter, Index, LexicalOnlyProvider, Query,
-    SearchHit, Thresholds, VectorStore, rrf_fuse,
+    EmbeddingProvider, EvalDataset, EvalReport, Filter, LexicalOnlyProvider, Query, SearchHit,
+    Thresholds, rrf_fuse,
 };
 
-/// What a hit is keyed by in both stores.
+/// What a hit is keyed by: argosy, namespace directory, concept id, passage.
 type Key = (String, String, String, u32);
 
-/// The default namespace walk `Index::new` uses.
-const NAMESPACES: [Namespace; 4] = [
-    Namespace::Document,
-    Namespace::Skill,
-    Namespace::Styleguide,
-    Namespace::Memory,
-];
+/// How many of each unfiltered leg are kept with their scores.
+const PINNED: usize = 10;
+
+/// More passages than any corpus has: a leg's whole ranking.
+const EVERYTHING: usize = 10_000;
+
+/// The `k` a ranking is cut at besides the whole of it.
+const SMALL_K: [usize; 4] = [1, 3, 5, 10];
 
 fn workspace(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
 }
 
-// --- The two stores over one project ---
-
-/// The same project in both stores.
-struct Both {
-    ctx: ProjectContext,
-    sqlite: Index<MockEmbedder, SqliteVecStore>,
-    engine: ProjectEngine<MockEmbedder>,
-    embedder: MockEmbedder,
-    // Kept alive for the SQLite file and the store.
-    _dirs: (TempDir, Scratch),
-}
+// --- Corpora ---
 
 /// Writes `ctx`'s project into `store`: the local bundle as the project's
 /// own, each import under a checkout name of its own.
@@ -65,34 +73,6 @@ fn write_project(store: &Store, ctx: &ProjectContext) {
             .unwrap();
     }
 }
-
-fn both(ctx: ProjectContext) -> Both {
-    let sqlite_dir = TempDir::new().unwrap();
-    let scratch = Scratch::new();
-    let mut sqlite = Index::new(
-        MockEmbedder::new(),
-        SqliteVecStore::open(sqlite_dir.path().join("index.db")).unwrap(),
-    );
-    sqlite.reconcile(&ctx).unwrap();
-    write_project(&scratch.store(), &ctx);
-    let mut engine = ProjectEngine::open(
-        &scratch.store(),
-        SLUG,
-        MockEmbedder::new(),
-        EngineSettings::default(),
-    )
-    .unwrap();
-    engine.ensure_indexed(|_| {}).unwrap();
-    Both {
-        ctx,
-        sqlite,
-        engine,
-        embedder: MockEmbedder::new(),
-        _dirs: (sqlite_dir, scratch),
-    }
-}
-
-// --- Corpora ---
 
 /// `evals/corpus` as the local bundle.
 fn corpus_a() -> (TempDir, ProjectContext) {
@@ -186,156 +166,15 @@ fn corpus_c() -> (TempDir, ProjectContext) {
     (local, ctx)
 }
 
-// --- Comparison ---
-
-fn keyed(hits: &[SearchHit]) -> Vec<(Key, f32)> {
-    hits.iter()
-        .map(|hit| {
-            (
-                (
-                    hit.concept.argosy.clone(),
-                    hit.concept.namespace.as_dir_name().to_string(),
-                    hit.concept.id.as_str().to_string(),
-                    hit.chunk_ordinal,
-                ),
-                hit.score,
-            )
-        })
-        .collect()
-}
-
-/// The tie group of `list` from `start`: its keys, and where it ends. A
-/// neighbour closer than `tie` is in the same group.
-fn group(list: &[(Key, f32)], start: usize, tie: f32) -> (BTreeSet<Key>, usize) {
-    let mut end = start;
-    while end + 1 < list.len() && (list[end + 1].1 - list[end].1).abs() < tie {
-        end += 1;
-    }
-    (
-        list[start..=end]
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect(),
-        end + 1,
-    )
-}
-
-/// The first three hits, for failure messages.
-fn top(hits: &[SearchHit]) -> Vec<(String, f32, String)> {
-    hits[..hits.len().min(3)]
-        .iter()
-        .map(|hit| {
-            (
-                hit.concept.id.to_string(),
-                hit.score,
-                hit.passage[..hit.passage.len().min(60)].to_string(),
-            )
-        })
-        .collect()
-}
-
-/// Same hits, same scores, same order except across ties (`tie` is what
-/// counts as one): a group cut by `k` may pick other members.
-fn assert_same(sqlite: &[SearchHit], store: &[SearchHit], tie: f32, what: &str) {
-    let (a, b) = (keyed(sqlite), keyed(store));
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].0 == b[j].0 {
-            assert!(
-                (a[i].1 - b[j].1).abs() <= tie,
-                "{what}: {i} {:?}: {} vs {}\n  sqlite: {:?}\n  store:  {:?}",
-                a[i].0,
-                a[i].1,
-                b[j].1,
-                top(sqlite),
-                top(store),
-            );
-            i += 1;
-            j += 1;
-            continue;
-        }
-        let (ga, next_a) = group(&a, i, tie);
-        let (gb, next_b) = group(&b, j, tie);
-        if next_a == a.len() && next_b == b.len() {
-            // Both cut by `k` inside one tie group: other members, same score.
-            let _ = (ga, gb);
-        } else {
-            assert_eq!(ga, gb, "{what}: tie groups at {i} differ");
-        }
-        assert!(
-            (a[i].1 - b[j].1).abs() <= tie,
-            "{what}: tied scores {} vs {}",
-            a[i].1,
-            b[j].1
-        );
-        i = next_a;
-        j = next_b;
-    }
-    assert_eq!(
-        (i, j),
-        (a.len(), b.len()),
-        "{what}: lengths {} vs {}",
-        a.len(),
-        b.len()
-    );
-}
-
-/// A query with no tokens embeds to the zero vector: every passage scores
-/// alike and nothing ranks, so which `k` of them come back is each side's own
-/// pick, and vec0's is not the store's. What holds is that both tie
-/// throughout, at the score their arithmetic gives, and return as many.
-fn assert_tied(sqlite: &[SearchHit], store: &[SearchHit], what: &str) {
-    assert_eq!(sqlite.len(), store.len(), "{what}: lengths");
-    for (side, hits, score) in [("vec0", sqlite, 0.5), ("the store", store, 0.0)] {
-        assert!(
-            hits.iter().all(|hit| (hit.score - score).abs() <= 1e-5),
-            "{what}: {side} does not tie at {score}: {:?}",
-            top(hits)
-        );
-    }
-}
-
-/// Every passage of `ctx`'s argosies named in `names`, as the default walk
-/// sees them: the local bundle whole, imports without their memory.
-fn words(ctx: &ProjectContext, names: &[&str]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let local: &Argosy = ctx.local();
-    for (argosy, is_local) in
-        once((local, true)).chain(ctx.imported().map(|argosy| (argosy, false)))
-    {
-        if !is_local && !names.contains(&argosy.manifest().name()) {
-            continue;
-        }
-        let namespaces: Vec<Namespace> = NAMESPACES
-            .iter()
-            .filter(|namespace| is_local || **namespace != Namespace::Memory)
-            .cloned()
-            .collect();
-        let found =
-            super::super::passages::passages(argosy, &namespaces, chunk::ChunkConfig::default())
-                .unwrap();
-        for input in &found.inputs {
-            for word in input.embed_text.split(|c: char| !c.is_alphanumeric()) {
-                if !word.is_empty() {
-                    out.insert(word.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The manifest names of every visible argosy, local first.
-fn names(ctx: &ProjectContext) -> Vec<String> {
-    let local: &Argosy = ctx.local();
-    once(local)
-        .chain(ctx.imported())
-        .map(|argosy| argosy.manifest().name().to_string())
-        .collect()
-}
-
+/// The filter matrix: every kind of constraint, each alone and composed,
+/// and empty allow-lists.
 fn filters(ctx: &ProjectContext) -> Vec<Filter> {
-    let names = names(ctx);
+    let names: Vec<String> = once(ctx.local().manifest().name().to_string())
+        .chain(
+            ctx.imported()
+                .map(|argosy| argosy.manifest().name().to_string()),
+        )
+        .collect();
     let list = || Filter::default();
     vec![
         list(),
@@ -405,475 +244,614 @@ fn filters(ctx: &ProjectContext) -> Vec<Filter> {
     ]
 }
 
-/// The queries every filter and `k` run with.
-fn matrix_queries(words: &BTreeSet<String>) -> Vec<String> {
-    let mut queries: Vec<String> = Vec::new();
-    let dataset: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(workspace("evals/retrieval.json")).unwrap())
-            .unwrap();
-    for query in dataset["queries"].as_array().unwrap() {
-        queries.push(query["query"].as_str().unwrap().to_string());
-    }
-    let sample: Vec<&String> = words.iter().step_by((words.len() / 12).max(1)).collect();
-    for pair in sample.windows(2) {
-        queries.push(format!("{} {}", pair[0], pair[1]));
-    }
-    queries.extend([
-        "USR-1042".to_string(),
-        "snake_case CamelCase kebab-case".to_string(),
-        "a1-b2 v1.2".to_string(),
-        "CAFÉ RÉSUMÉ Zürich".to_string(),
-        "cafe\u{301} resume\u{301}".to_string(),
-        "中文 한국어 テスト".to_string(),
-        "a🚀b 🚀 😁".to_string(),
-        "שָׁלוֹם".to_string(),
-        "שָׁלוֹם תַּג".to_string(),
-        "ש ל ו ם".to_string(),
-        "shalom".to_string(),
-        "ภาษาไทย ทดสอบ".to_string(),
-        "omnipresent".to_string(),
-        "omnipresent alpha".to_string(),
-        "same term in id".to_string(),
-        "document/code document/accents.md".to_string(),
-        "skill/rotate".to_string(),
-        "Sentence 150".to_string(),
-        (1..=33)
-            .map(|i| format!("word{i}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "omnipresent omnipresent omnipresent".to_string(),
-        "!!! --- ...".to_string(),
-        "\u{5B0}".to_string(),
-        "".to_string(),
-    ]);
-    queries
+// --- The fixture ---
+
+/// What counts as one score, comparing a leg with its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tie {
+    /// A cosine: vec0's distance carries float noise where the store's is exact.
+    Cosine,
+    /// A BM25 score, relative: FTS5's likewise.
+    Lexical,
 }
 
-/// vec0 caps `k` at 4,096, so SQLite can only show the first stretch of a
-/// full ranking; the store has no such limit.
-const SQLITE_K_CAP: usize = 4096;
-
-fn check(both: &mut Both, query: &str, filter: &Filter, k: usize, what: &str) {
-    let vector = both.embedder.embed(&[query.to_string()]).unwrap().remove(0);
-    let sqlite = both
-        .sqlite
-        .store()
-        .search(&vector, k.min(SQLITE_K_CAP), filter)
-        .unwrap();
-    let visible = both.engine.visible();
-    let store = vector_leg(&vector, &visible, k, filter).unwrap();
-    let store = both.engine.hits_of(store).unwrap();
-    let store = &store[..store.len().min(sqlite.len().max(k.min(SQLITE_K_CAP)))];
-    // vec0 reports the L2 distance; over unit vectors its square is 2 − 2·cosine.
-    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let ranked = (norm - 1.0).abs() < 1e-6;
-    // A query with no tokens embeds to the zero vector, where every passage
-    // scores alike: vec0's distances still carry float noise, so for the
-    // fusion below nothing less than everything counts as a tie.
-    let tie = if ranked { 1e-5 } else { f32::INFINITY };
-    let cosine: Vec<SearchHit> = sqlite
-        .iter()
-        .cloned()
-        .map(|mut hit| {
-            hit.score = 1.0 - hit.score * hit.score / 2.0;
-            hit
-        })
-        .collect();
-    if ranked {
-        assert_same(
-            &cosine,
-            store,
-            tie,
-            &format!("{what}: vector leg of {query:?}"),
-        );
-    } else {
-        assert_tied(&cosine, store, &format!("{what}: vector leg of {query:?}"));
+impl Tie {
+    fn within(self, a: f32, b: f32) -> bool {
+        match self {
+            Self::Cosine => (a - b).abs() <= 1e-5,
+            Self::Lexical => (a - b).abs() <= 1e-6 * b.abs().max(1.0),
+        }
     }
-
-    let sqlite = both
-        .sqlite
-        .store()
-        .lexical_search(query, k, filter)
-        .unwrap();
-    let store = both
-        .engine
-        .hits_of(lexical_leg(query, &visible, k, filter))
-        .unwrap();
-    let mut a = keyed(&sqlite);
-    let mut b = keyed(&store);
-    a.sort_by(|x, y| x.0.cmp(&y.0));
-    b.sort_by(|x, y| x.0.cmp(&y.0));
-    assert_eq!(
-        a.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-        b.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-        "{what}: lexical hits of {query:?} with {filter:?}"
-    );
-    for ((_, x), (_, y)) in a.iter().zip(&b) {
-        assert!(
-            (x - y).abs() <= 1e-6 * y.abs().max(1.0),
-            "{what}: {query:?}: {x} vs {y}"
-        );
-    }
-    assert_same(
-        &sqlite,
-        &store,
-        1e-6,
-        &format!("{what}: lexical leg of {query:?}"),
-    );
-
-    // The fused list is the fusion of exactly the two legs above, at the
-    // engine's own depth, truncated to `k`.
-    let fused_k = k.min(SQLITE_FUSED_K_CAP);
-    let fetch = crate::index::hybrid_fetch_k(fused_k);
-    let store_vector = store_vector_leg(&vector, &visible, fetch, filter, both);
-    let store_words = store_words_leg(query, &visible, fetch, filter, both);
-    let expected = rrf_fuse(&[store_vector.clone(), store_words.clone()], fused_k);
-    let found = both
-        .engine
-        .search(&Query {
-            text: query.to_string(),
-            k: fused_k,
-            filter: filter.clone(),
-        })
-        .unwrap();
-    assert_eq!(
-        keyed(&found),
-        keyed(&expected),
-        "{what}: fused at k = {fused_k} of {query:?}"
-    );
-
-    // End to end against `Index::search`, once per query and filter, at a
-    // depth that covers the corpus so no tie group is cut by the fetch window.
-    if k < 10_000 {
-        return;
-    }
-    let sqlite = rrf_fuse(
-        &[
-            as_the_store_scores(
-                both.sqlite.store().search(&vector, fetch, filter).unwrap(),
-                &store_vector,
-                tie,
-                true,
-            ),
-            as_the_store_scores(
-                both.sqlite
-                    .store()
-                    .lexical_search(query, fetch, filter)
-                    .unwrap(),
-                &store_words,
-                1e-6,
-                false,
-            ),
-        ],
-        fused_k,
-    );
-    assert_same(
-        &sqlite,
-        &found,
-        1e-6,
-        &format!("{what}: fused by SQLite of {query:?}"),
-    );
 }
 
-/// vec0 caps `k` at 4,096 on the vector leg's over-fetch, so `Index::search`
-/// can go no deeper than a quarter of that end to end.
-const SQLITE_FUSED_K_CAP: usize = SQLITE_K_CAP / 4;
+/// One record of a corpus's fixture file.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "rec", rename_all = "lowercase")]
+enum Record {
+    Corpus {
+        name: String,
+        /// The local bundle's manifest name.
+        local: String,
+        /// How many passages the corpus has, as the default walk chunks it.
+        passages: usize,
+    },
+    Filter {
+        f: usize,
+        /// How many passages the filter passes.
+        n: usize,
+    },
+    Query {
+        q: usize,
+        text: String,
+    },
+    Case {
+        q: usize,
+        f: usize,
+        /// Passages with a query term among those the filter passes: the
+        /// lexical leg's size at every depth.
+        nl: usize,
+        /// Only on the unfiltered case from here on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tied: Option<bool>,
+        /// Each leg's whole ranking in order, each run of tied scores sorted
+        /// by key: the first 16 hex digits of the SHA-256 of that listing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l: Option<String>,
+        /// Each leg's first [`PINNED`] hits as the fixture spells their keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tv: Option<Vec<(String, f32)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tl: Option<Vec<(String, f32)>>,
+    },
+    Word {
+        text: String,
+        nl: usize,
+        l: String,
+    },
+}
 
-fn key(hit: &SearchHit) -> Key {
+/// One unfiltered case, kept by query index.
+#[derive(Debug, Clone, Default)]
+struct Pinned {
+    nl: usize,
+    tied: bool,
+    v: String,
+    l: String,
+    tv: Vec<(Key, f32)>,
+    tl: Vec<(Key, f32)>,
+}
+
+/// A corpus's recording.
+#[derive(Debug, Default)]
+struct Fixture {
+    local: String,
+    passages: usize,
+    /// How many passages each filter passes, by index.
+    filters: Vec<usize>,
+    queries: Vec<String>,
+    /// The unfiltered case of each query, by index.
+    unfiltered: Vec<Pinned>,
+    /// The lexical leg's size under each filter, by `(query, filter)`.
+    lexical: std::collections::HashMap<(usize, usize), usize>,
+    words: Vec<(String, usize, String)>,
+}
+
+fn corpus(file: &str) -> Fixture {
+    let text = fs::read_to_string(workspace(&format!("tests/fixtures/search/{file}.jsonl")))
+        .unwrap_or_else(|error| panic!("{}: {error}", file));
+    let mut fixture = Fixture::default();
+    for line in text.lines() {
+        match serde_json::from_str::<Record>(line).unwrap_or_else(|error| panic!("{file}: {error}"))
+        {
+            Record::Corpus {
+                local, passages, ..
+            } => {
+                fixture.local = local;
+                fixture.passages = passages;
+            }
+            Record::Filter { f, n } => {
+                assert_eq!(f, fixture.filters.len(), "{file}: filters in order");
+                fixture.filters.push(n);
+            }
+            Record::Query { q, text } => {
+                assert_eq!(q, fixture.queries.len(), "{file}: queries in order");
+                fixture.queries.push(text);
+            }
+            Record::Case {
+                q,
+                f,
+                nl,
+                tied,
+                v,
+                l,
+                tv,
+                tl,
+            } => {
+                let known = (q, f, nl);
+                assert!(
+                    fixture.lexical.insert((q, f), nl).is_none(),
+                    "{file}: {known:?} twice"
+                );
+                if f == 0 {
+                    assert_eq!(q, fixture.unfiltered.len(), "{file}: cases in order");
+                    fixture.unfiltered.push(Pinned {
+                        nl,
+                        tied: tied.unwrap_or(false),
+                        v: v.unwrap_or_default(),
+                        l: l.unwrap_or_default(),
+                        tv: tv.map_or_default(|entries| {
+                            entries
+                                .iter()
+                                .map(|(key, score)| (parsed(key), *score))
+                                .collect()
+                        }),
+                        tl: tl.map_or_default(|entries| {
+                            entries
+                                .iter()
+                                .map(|(key, score)| (parsed(key), *score))
+                                .collect()
+                        }),
+                    });
+                }
+            }
+            Record::Word { text, nl, l } => fixture.words.push((text, nl, l)),
+        }
+    }
+    assert!(!fixture.queries.is_empty(), "{file}: no queries");
+    fixture
+}
+
+/// A key as the fixture spells it: `<argosy>/<concept id>#<ordinal>`.
+fn spelled(key: &Key) -> String {
+    format!("{}/{}#{}", key.0, key.2, key.3)
+}
+
+fn parsed(text: &str) -> Key {
+    let (path, ordinal) = text.rsplit_once('#').expect("a key ends in `#<ordinal>`");
+    let (argosy, id) = path.split_once('/').expect("a key starts with `<argosy>/`");
     (
-        hit.concept.argosy.clone(),
-        hit.concept.namespace.as_dir_name().to_string(),
-        hit.concept.id.as_str().to_string(),
-        hit.chunk_ordinal,
+        argosy.to_string(),
+        Namespace::from_dir_name(id.split('/').next().unwrap_or_default())
+            .as_dir_name()
+            .to_string(),
+        id.to_string(),
+        ordinal.parse().expect("an ordinal"),
     )
 }
 
-/// The store's vector leg, as `(key, cosine)`.
-fn store_vector_leg(
-    vector: &[f32],
-    visible: &[Visible<'_>],
-    fetch: usize,
-    filter: &Filter,
-    both: &Both,
-) -> Vec<SearchHit> {
-    let hits = vector_leg(vector, visible, fetch, filter).unwrap();
-    both.engine.hits_of(hits).unwrap()
-}
+// --- Comparison ---
 
-/// The store's lexical leg.
-fn store_words_leg(
-    query: &str,
-    visible: &[Visible<'_>],
-    fetch: usize,
-    filter: &Filter,
-    both: &Both,
-) -> Vec<SearchHit> {
-    let hits = lexical_leg(query, visible, fetch, filter);
-    both.engine.hits_of(hits).unwrap()
-}
-
-/// SQLite's leg scored and ordered as the store scores and orders it. vec0's
-/// distances and FTS5's BM25 carry float noise where the store's are exact: an
-/// orthogonal passage's `1 − d²/2` lands either side of 0, and `rrf_fuse`
-/// gives only *equal* scores a shared rank, so SQLite's ranking of a true tie
-/// is noise and so is any fusion built on it. Where a score agrees with the
-/// store's within `tolerance` it becomes the store's; the leg is then ordered
-/// as the store orders it (the legs themselves are compared as found). A
-/// vector leg arrives as vec0's L2 distance and leaves as the cosine.
-fn as_the_store_scores(
-    sqlite: Vec<SearchHit>,
-    exact: &[SearchHit],
-    tolerance: f32,
-    vector_leg: bool,
-) -> Vec<SearchHit> {
-    let exact: HashMap<Key, f32> = exact.iter().map(|hit| (key(hit), hit.score)).collect();
-    let mut out: Vec<SearchHit> = sqlite
-        .into_iter()
-        .map(|mut hit| {
-            hit.score = if vector_leg {
-                1.0 - hit.score * hit.score / 2.0
-            } else {
-                hit.score
-            };
-            if let Some(score) = exact.get(&key(&hit)) {
-                // As the leg comparisons judge agreement: absolute for a
-                // cosine, relative for a BM25 score.
-                let within = (hit.score - score).abs()
-                    <= if vector_leg {
-                        tolerance
-                    } else {
-                        tolerance * score.abs().max(1.0)
-                    };
-                if within {
-                    hit.score = *score;
-                }
-            }
-            hit
+fn keyed(hits: &[SearchHit]) -> Vec<(Key, f32)> {
+    hits.iter()
+        .map(|hit| {
+            (
+                (
+                    hit.concept.argosy.clone(),
+                    hit.concept.namespace.as_dir_name().to_string(),
+                    hit.concept.id.as_str().to_string(),
+                    hit.chunk_ordinal,
+                ),
+                hit.score,
+            )
         })
-        .collect();
-    // As the store orders a leg: score, then argosy name, passage path and
-    // ordinal.
-    let order = |hit: &SearchHit| {
-        (
-            hit.concept.argosy.clone(),
-            format!("{}.md", hit.concept.id),
-            hit.chunk_ordinal,
-        )
-    };
-    out.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| order(a).cmp(&order(b)))
-    });
-    out
+        .collect()
 }
 
-/// Small `k` must be a prefix of the store's own full ranking.
-fn check_prefixes(both: &Both, query: &str, filter: &Filter) {
-    let vector = both.embedder.embed(&[query.to_string()]).unwrap().remove(0);
-    let visible = both.engine.visible();
-    let full = both
-        .engine
-        .hits_of(vector_leg(&vector, &visible, 10_000, filter).unwrap())
-        .unwrap();
-    let lexical_full = both
-        .engine
-        .hits_of(lexical_leg(query, &visible, 10_000, filter))
-        .unwrap();
-    for k in [1usize, 3, 5, 10] {
-        let prefix = both
-            .engine
-            .hits_of(vector_leg(&vector, &visible, k, filter).unwrap())
-            .unwrap();
-        assert_eq!(
-            keyed(&prefix),
-            keyed(&full)[..k.min(full.len())],
-            "{query:?}"
+/// The tie group of `list` from `start`, sorted by key, and where it ends. A
+/// neighbour within `tie` of the one before it is in the same group.
+fn group(list: &[(Key, f32)], start: usize, tie: Tie) -> (Vec<Key>, usize) {
+    let mut end = start;
+    while end + 1 < list.len() && tie.within(list[end + 1].1, list[end].1) {
+        end += 1;
+    }
+    let mut keys: Vec<Key> = list[start..=end]
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    (keys, end + 1)
+}
+
+/// The first three hits, for failure messages.
+fn top(list: &[(Key, f32)]) -> Vec<(String, f32)> {
+    list[..list.len().min(3)]
+        .iter()
+        .map(|(key, score)| (spelled(key), *score))
+        .collect()
+}
+
+/// Same hits, same scores, same order except across ties: a group cut by
+/// `k` may pick other members.
+fn assert_same(expected: &[(Key, f32)], found: &[(Key, f32)], tie: Tie, what: &str) {
+    let (mut i, mut j) = (0, 0);
+    while i < expected.len() && j < found.len() {
+        if expected[i].0 == found[j].0 {
+            assert!(
+                tie.within(expected[i].1, found[j].1),
+                "{what}: {i} {:?}: {} vs {}\n  recorded: {:?}\n  found:    {:?}",
+                expected[i].0,
+                expected[i].1,
+                found[j].1,
+                top(expected),
+                top(found),
+            );
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (ga, next_a) = group(expected, i, tie);
+        let (gb, next_b) = group(found, j, tie);
+        if next_a == expected.len() && next_b == found.len() {
+            // Both cut by `k` inside one tie group: other members, same score.
+            let _ = (ga, gb);
+        } else {
+            assert_eq!(ga, gb, "{what}: tie groups at {i} differ");
+        }
+        assert!(
+            tie.within(expected[i].1, found[j].1),
+            "{what}: tied scores {} vs {}",
+            expected[i].1,
+            found[j].1
         );
-        let prefix = both
-            .engine
+        i = next_a;
+        j = next_b;
+    }
+    assert_eq!(
+        (i, j),
+        (expected.len(), found.len()),
+        "{what}: lengths {} vs {}",
+        expected.len(),
+        found.len()
+    );
+}
+
+/// `part` is `whole` with some hits left out and the rest in order,
+/// scoring just the same.
+fn assert_restriction(part: &[(Key, f32)], whole: &[(Key, f32)], what: &str) {
+    let mut j = 0;
+    for (key, score) in part {
+        while j < whole.len() && &whole[j].0 != key {
+            j += 1;
+        }
+        let Some((_, whole_score)) = whole.get(j) else {
+            panic!(
+                "{what}: {} is ranked under the filter but not without it",
+                spelled(key)
+            );
+        };
+        assert_eq!(
+            score,
+            whole_score,
+            "{what}: {} scores {score} under the filter and {whole_score} without it",
+            spelled(key)
+        );
+        j += 1;
+    }
+}
+
+/// A leg's whole ranking in order, each run of tied scores sorted by key, as
+/// a short digest: what the fixture pins a full ranking by.
+fn digest(list: &[(Key, f32)], tie: Tie) -> String {
+    let mut text = String::new();
+    let mut start = 0;
+    while start < list.len() {
+        let (keys, next) = group(list, start, tie);
+        for key in &keys {
+            text.push_str(&spelled(key));
+            text.push('\n');
+        }
+        start = next;
+    }
+    crate::hash::sha256_hex(text.as_bytes())[..16].to_string()
+}
+
+// --- The engine ---
+
+/// The corpus as a project in the store, indexed once with the mock embedder.
+struct Indexed {
+    ctx: ProjectContext,
+    engine: ProjectEngine<MockEmbedder>,
+    embedder: MockEmbedder,
+    _scratch: Scratch,
+}
+
+fn indexed(ctx: ProjectContext) -> Indexed {
+    let scratch = Scratch::new();
+    write_project(&scratch.store(), &ctx);
+    let mut engine = ProjectEngine::open(
+        &scratch.store(),
+        SLUG,
+        MockEmbedder::new(),
+        EngineSettings::default(),
+    )
+    .unwrap();
+    engine.ensure_indexed(|_| {}).unwrap();
+    Indexed {
+        ctx,
+        engine,
+        embedder: MockEmbedder::new(),
+        _scratch: scratch,
+    }
+}
+
+impl Indexed {
+    fn vector_leg(&self, vector: &[f32], k: usize, filter: &Filter) -> Vec<SearchHit> {
+        let visible = self.engine.visible();
+        self.engine
+            .hits_of(vector_leg(vector, &visible, k, filter).unwrap())
+            .unwrap()
+    }
+
+    fn lexical_leg(&self, query: &str, k: usize, filter: &Filter) -> Vec<SearchHit> {
+        let visible = self.engine.visible();
+        self.engine
             .hits_of(lexical_leg(query, &visible, k, filter))
+            .unwrap()
+    }
+
+    fn lexical(&self, query: &str, k: usize, filter: &Filter) -> Vec<(Key, f32)> {
+        keyed(&self.lexical_leg(query, k, filter))
+    }
+
+    fn embed(&self, query: &str) -> Vec<f32> {
+        self.embedder.embed(&[query.to_string()]).unwrap().remove(0)
+    }
+}
+
+/// That a small `k` gives a prefix of the leg's whole ranking, and that a
+/// search is the fusion of exactly the two legs at the engine's own depth.
+fn check_ranking(store: &mut Indexed, query: &str, filter: &Filter, what: &str) {
+    let vector = store.embed(query);
+    let whole = (
+        keyed(&store.vector_leg(&vector, EVERYTHING, filter)),
+        store.lexical(query, EVERYTHING, filter),
+    );
+    for k in SMALL_K {
+        let prefix = keyed(&store.vector_leg(&vector, k, filter));
+        assert_eq!(
+            prefix,
+            &whole.0[..k.min(whole.0.len())],
+            "{what}: the vector leg at k = {k} is not a prefix of the whole ranking"
+        );
+        let prefix = store.lexical(query, k, filter);
+        assert_eq!(
+            prefix,
+            &whole.1[..k.min(whole.1.len())],
+            "{what}: the lexical leg at k = {k} is not a prefix of the whole ranking"
+        );
+    }
+    for k in SMALL_K.into_iter().chain(once(EVERYTHING)) {
+        let fetch = crate::index::hybrid_fetch_k(k);
+        let expected = rrf_fuse(
+            &[
+                store.vector_leg(&vector, fetch, filter),
+                store.lexical_leg(query, fetch, filter),
+            ],
+            k,
+        );
+        let found = store
+            .engine
+            .search(&Query {
+                text: query.to_string(),
+                k,
+                filter: filter.clone(),
+            })
             .unwrap();
         assert_eq!(
-            keyed(&prefix),
-            keyed(&lexical_full)[..k.min(lexical_full.len())],
-            "{query:?}"
+            keyed(&found),
+            keyed(&expected),
+            "{what}: the search at k = {k} is not the fusion of its legs"
         );
+    }
+}
+
+/// Every query, filter and `k` of one corpus against its recording.
+fn check_corpus(file: &str, ctx: ProjectContext) {
+    let mut fixture = corpus(file);
+    assert_eq!(
+        fixture.local,
+        ctx.local().manifest().name(),
+        "{file}: the local bundle"
+    );
+    let mut store = indexed(ctx);
+    let filters = filters(&store.ctx);
+    assert_eq!(
+        fixture.filters.len(),
+        filters.len(),
+        "{file}: the filter matrix changed"
+    );
+    for (qi, query) in fixture.queries.iter().enumerate() {
+        let pinned = std::mem::take(&mut fixture.unfiltered[qi]);
+        let what = format!("{file}: {query:?}");
+        let none = &filters[0];
+        let vector = store.embed(query);
+        let whole = (
+            keyed(&store.vector_leg(&vector, EVERYTHING, none)),
+            store.lexical(query, EVERYTHING, none),
+        );
+        assert_eq!(
+            whole.0.len(),
+            fixture.passages,
+            "{what}: the vector leg ranks every passage"
+        );
+        assert_eq!(whole.1.len(), pinned.nl, "{what}: lexical hits");
+        if pinned.tied {
+            assert!(
+                whole.0.iter().all(|(_, score)| score.abs() <= 1e-5),
+                "{what}: a query with no tokens ties every passage at zero: {:?}",
+                top(&whole.0)
+            );
+        } else {
+            assert_same(
+                &pinned.tv,
+                &whole.0[..PINNED.min(whole.0.len())],
+                Tie::Cosine,
+                &what,
+            );
+        }
+        assert_same(
+            &pinned.tl,
+            &whole.1[..PINNED.min(whole.1.len())],
+            Tie::Lexical,
+            &what,
+        );
+        assert_eq!(
+            digest(&whole.0, Tie::Cosine),
+            pinned.v,
+            "{what}: vector leg"
+        );
+        assert_eq!(
+            digest(&whole.1, Tie::Lexical),
+            pinned.l,
+            "{what}: lexical leg"
+        );
+        check_ranking(&mut store, query, none, &what);
+
+        for (fi, filter) in filters.iter().enumerate().skip(1) {
+            let what = format!("{what} under filter {fi}");
+            let part = (
+                keyed(&store.vector_leg(&vector, EVERYTHING, filter)),
+                store.lexical(query, EVERYTHING, filter),
+            );
+            assert_eq!(part.0.len(), fixture.filters[fi], "{what}: passages passed");
+            assert_eq!(
+                part.1.len(),
+                fixture.lexical[&(qi, fi)],
+                "{what}: lexical hits"
+            );
+            assert_restriction(&part.0, &whole.0, &what);
+            assert_restriction(&part.1, &whole.1, &what);
+            check_ranking(&mut store, query, filter, &what);
+        }
+    }
+    for (word, nl, l) in &fixture.words {
+        let what = format!("{file}: {word:?}");
+        let whole = store.lexical(word, EVERYTHING, &filters[0]);
+        assert_eq!(whole.len(), *nl, "{what}: lexical hits");
+        assert_eq!(digest(&whole, Tie::Lexical), *l, "{what}: lexical leg");
+        check_ranking(&mut store, word, &filters[0], &what);
     }
 }
 
 #[test]
 fn the_legs_match_sqlite_on_the_eval_corpus() {
     let (_dir, ctx) = corpus_a();
-    let mut both = both(ctx);
-    let words = words(&both.ctx, &["argosy-docs"]);
-    for filter in filters(&both.ctx) {
-        for query in matrix_queries(&words) {
-            for k in [1, 3, 5, 10, 10_000] {
-                check(&mut both, &query, &filter, k, "corpus a");
-            }
-            check_prefixes(&both, &query, &filter);
-        }
-    }
-    for word in &words {
-        for k in [5, 10_000] {
-            check(&mut both, word, &Filter::default(), k, "corpus a words");
-        }
-    }
+    check_corpus("eval-corpus", ctx);
 }
 
 #[test]
 fn the_legs_match_sqlite_on_a_project_with_rule_imports() {
     let (_local, _imported, ctx) = corpus_b();
-    let mut both = both(ctx);
-    let names = names(&both.ctx);
-    let words = words(
-        &both.ctx,
-        &names.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
-    for filter in filters(&both.ctx) {
-        for query in matrix_queries(&words) {
-            for k in [1, 3, 5, 10, 10_000] {
-                check(&mut both, &query, &filter, k, "corpus b");
-            }
-        }
-    }
-    for word in &words {
-        check(
-            &mut both,
-            word,
-            &Filter::default(),
-            10_000,
-            "corpus b words",
-        );
-    }
+    check_corpus("rule-imports", ctx);
 }
 
 #[test]
 fn the_legs_match_sqlite_on_a_tricky_corpus() {
     let (_dir, ctx) = corpus_c();
-    let mut both = both(ctx);
-    let words = words(&both.ctx, &["tricky"]);
-    for filter in filters(&both.ctx) {
-        for query in matrix_queries(&words) {
-            for k in [1, 3, 5, 10, 10_000] {
-                check(&mut both, &query, &filter, k, "corpus c");
-            }
-        }
-    }
-    for word in &words {
-        for k in [5, 10_000] {
-            check(&mut both, word, &Filter::default(), k, "corpus c words");
-        }
-    }
-}
-
-// --- The tokenizer against FTS5's own ---
-
-/// What FTS5's `unicode61` makes of `text`, through a scratch table and
-/// `fts5vocab`.
-fn fts5_tokens(conn: &rusqlite::Connection, text: &str) -> BTreeSet<String> {
-    conn.execute_batch("DELETE FROM t").unwrap();
-    conn.execute("INSERT INTO t(rowid, body) VALUES (1, ?1)", [text])
-        .unwrap();
-    let mut stmt = conn.prepare("SELECT term FROM v WHERE doc = 1").unwrap();
-    let terms = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<BTreeSet<_>>>()
-        .unwrap();
-    stmt.finalize().unwrap();
-    terms
+    check_corpus("tricky", ctx);
 }
 
 #[test]
-fn the_tokenizer_splits_as_fts5_does() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE VIRTUAL TABLE t USING fts5(body, tokenize='unicode61');
-         CREATE VIRTUAL TABLE v USING fts5vocab(t, 'row');",
-    )
-    .unwrap();
-    for text in [
-        "Café café cafe\u{301} ÉCOLE",
-        "USR-1042 snake_case a1-b2 v1.2 1,000",
-        "İ ı ß ẞ Σ ς ΣAS ἀς ᾈ",
-        "² ¹½ x² º ª aºb ʰx",
-        "中文 日本語語 ab中",
-        "a\u{E000}b \u{F8FF}c",
-        "😀 😁a 🏳️\u{200D}🌈 x😀y",
-        "e\u{300} \u{300} a\u{301}b",
-        "שָׁלוֹם עוֹלָם תַּג",
-        "ภาษาไทย ทดสอบ",
-        "soft\u{AD}hyphen \u{34F}x",
-    ] {
-        let mut ours = Vec::new();
-        super::super::unicode61::tokenize(text, &mut ours);
-        let ours: BTreeSet<String> = ours.into_iter().collect();
-        assert_eq!(fts5_tokens(&conn, text), ours, "{text:?}");
-    }
-}
-
-/// One row per BMP code point: FTS5's `(term, doc)` vocabulary equals ours.
-#[test]
-fn unicode61_sweep_matches_fts5_vocabulary() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE VIRTUAL TABLE t USING fts5(body, tokenize='unicode61');
-         CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance');",
-    )
-    .unwrap();
-    let texts: Vec<(u32, String)> = (0..0x1_0000)
-        .filter_map(|code| char::from_u32(code).map(|c| (code, c.to_string())))
-        .collect();
-    conn.execute_batch("BEGIN").unwrap();
-    {
-        let mut stmt = conn
-            .prepare("INSERT INTO t(rowid, body) VALUES (?1, ?2)")
-            .unwrap();
-        for (code, text) in &texts {
-            stmt.execute(rusqlite::params![*code as i64, text]).unwrap();
-        }
-        stmt.finalize().unwrap();
-    }
-    conn.execute_batch("COMMIT").unwrap();
-    let mut stmt = conn.prepare("SELECT term, doc FROM v").unwrap();
-    let theirs: BTreeSet<(String, u32)> = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    stmt.finalize().unwrap();
-    let mut ours: BTreeSet<(String, u32)> = BTreeSet::new();
-    let mut tokens = Vec::new();
-    for (code, text) in &texts {
-        tokens.clear();
-        super::super::unicode61::tokenize(text, &mut tokens);
-        for token in &tokens {
-            ours.insert((token.clone(), *code));
-        }
-    }
-    let only_theirs: Vec<_> = theirs.difference(&ours).take(20).collect();
-    let only_ours: Vec<_> = ours.difference(&theirs).take(20).collect();
-    assert!(
-        theirs == ours,
-        "{} vs {} terms; only FTS5's: {only_theirs:?}; only ours: {only_ours:?}",
-        theirs.len(),
-        ours.len()
+fn a_key_round_trips_through_its_spelling() {
+    let key: Key = (
+        "argosy-docs".to_string(),
+        "document".to_string(),
+        "document/architecture".to_string(),
+        3,
     );
+    assert_eq!(parsed(&spelled(&key)), key);
+}
+
+// --- The tokenizer against FTS5's recorded vocabulary ---
+
+/// `fts5-unicode61.json`: what FTS5's `unicode61` tokenizer made of each
+/// sample text, and of every one-character document in the BMP.
+#[derive(Deserialize)]
+struct Tokenizer {
+    /// `(text, its distinct terms)`.
+    samples: Vec<(String, Vec<String>)>,
+    /// The vocabulary of one-character documents, as runs over code points:
+    /// `[first, last]` yields no term; `[first, last, delta]` yields the one
+    /// term `U+(code point + delta)` for each; `[code point, [terms]]` is
+    /// spelled out. Non-characters inside a run are skipped.
+    sweep: Vec<serde_json::Value>,
+}
+
+fn tokenizer() -> Tokenizer {
+    serde_json::from_str(
+        &fs::read_to_string(workspace("tests/fixtures/search/fts5-unicode61.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    super::super::unicode61::tokenize(text, &mut out);
+    out
 }
 
 #[test]
-fn an_empty_quoted_term_matches_nothing_in_either() {
-    // What FTS5 does with `""` in the OR list, probed: nothing, and the
-    // other terms score as if it were absent.
-    let (_dir, ctx) = corpus_c();
-    let mut both = both(ctx);
-    for query in ["\u{5B0}", "omnipresent \u{5B0}", "\u{5B0} omnipresent"] {
-        check(&mut both, query, &Filter::default(), 10_000, "empty term");
+fn the_tokenizer_splits_as_fts5_did() {
+    for (text, expected) in tokenizer().samples {
+        let expected: BTreeSet<String> = expected.into_iter().collect();
+        assert_eq!(
+            tokens(&text).into_iter().collect::<BTreeSet<_>>(),
+            expected,
+            "{text:?}"
+        );
     }
+}
+
+/// One row per BMP code point: FTS5's `(term, doc)` vocabulary, as recorded.
+#[test]
+fn unicode61_gives_fts5s_vocabulary_for_every_bmp_code_point() {
+    let mut covered = 0usize;
+    let numbers = |run: &[serde_json::Value]| -> Option<Vec<i64>> {
+        run.iter()
+            .map(|value| value.as_i64())
+            .collect::<Option<Vec<_>>>()
+    };
+    for run in tokenizer().sweep {
+        let run = run.as_array().expect("a sweep entry is an array");
+        let mut expected = |code: u32, terms: &[String]| {
+            let Some(c) = char::from_u32(code) else {
+                return;
+            };
+            covered += 1;
+            assert_eq!(tokens(&c.to_string()), terms, "U+{code:04X}");
+        };
+        if let Some([first, last]) = numbers(run).as_deref() {
+            let term = Vec::new();
+            for code in (*first as u32)..=(*last as u32) {
+                expected(code, &term);
+            }
+        } else if let Some([first, last, delta]) = numbers(run).as_deref() {
+            for code in (*first as u32)..=(*last as u32) {
+                let folded = (i64::from(code) + delta) as u32;
+                let term = char::from_u32(folded)
+                    .map(|c| vec![c.to_string()])
+                    .unwrap_or_default();
+                expected(code, &term);
+            }
+        } else if let [code, terms] = run.as_slice() {
+            let terms: Vec<String> = terms
+                .as_array()
+                .expect("a spelled-out entry lists its terms")
+                .iter()
+                .map(|term| term.as_str().expect("a term").to_string())
+                .collect();
+            expected(code.as_u64().unwrap() as u32, &terms);
+        } else {
+            panic!("malformed sweep entry {run:?}");
+        }
+    }
+    assert_eq!(
+        covered,
+        0x1_0000 - 0x800,
+        "every BMP code point but the surrogates"
+    );
 }
 
 // --- The retrieval eval over segments ---
@@ -971,7 +949,7 @@ fn the_retrieval_eval_passes_its_floors_with_the_default_model() {
     assert!(report.passed, "{report:?}");
 }
 
-// --- The speed gate ---
+// --- Many passages ---
 
 const BENCH_MODEL: &str = "bench-384@1";
 const BENCH_QUERY: &str = "w3 w17 w250 w999 w1";
@@ -997,7 +975,8 @@ fn bench_document(random: &mut u64, words: usize) -> String {
     text
 }
 
-/// A synthetic local bundle of `count` passages, each a file of its own.
+/// A synthetic local bundle of `count` passages, each a file of its own,
+/// alternating between `document/` and `memory/`.
 fn bench_bundle(count: usize) -> TempDir {
     let mut random = 0x2545_F491_4F6C_DD1D_u64;
     let files: Vec<(String, String)> = (0..count)
@@ -1026,182 +1005,56 @@ fn bench_embedder() -> MockEmbedder {
     MockEmbedder::with_model_id(BENCH_MODEL).with_dimension(384)
 }
 
-/// The process [`fresh_process_open_and_search_is_no_slower_than_sqlite`]
-/// starts; prints the microseconds its role took, and for the store roles
-/// what checking the segment's digest costs on top. Does nothing on its own.
+/// Filters apply before the top `k` are taken, with no cap on the way: over
+/// 5,000 passages a filter that passes thousands still ranks every one, where
+/// the SQLite store's vector search capped `k` at 4,096.
 #[test]
-#[ignore = "helper process for fresh_process_open_and_search_is_no_slower_than_sqlite"]
-fn bench_child() {
-    let (Ok(root), Ok(role), Ok(bundle), Ok(index)) = (
-        env::var("ARGOSY_BENCH_ROOT"),
-        env::var("ARGOSY_BENCH_ROLE"),
-        env::var("ARGOSY_BENCH_BUNDLE"),
-        env::var("ARGOSY_BENCH_INDEX"),
-    ) else {
-        return;
-    };
-    let root = Path::new(&root);
-    let started = Instant::now();
-    let query = || Query::unscoped(BENCH_QUERY, 10);
-    let (elapsed, verifying) = match role.as_str() {
-        "sqlite" => {
-            let ctx = ProjectContext::open(Path::new(&bundle), []).unwrap();
-            let index = Index::new(
-                bench_embedder(),
-                SqliteVecStore::open(root.join("index.db")).unwrap(),
-            );
-            assert_eq!(index.search(&ctx, &query()).unwrap().len(), 10);
-            (started.elapsed().as_micros(), 0)
-        }
-        role @ ("store" | "filtered") => {
-            let store = Store::open(root.join("store")).unwrap();
-            let filter = if role == "filtered" {
-                Filter {
-                    namespaces: Some(vec![Namespace::Document]),
-                    ..Filter::default()
-                }
-            } else {
-                Filter::default()
-            };
-            let query = Query {
-                text: BENCH_QUERY.to_string(),
-                k: 10,
-                filter,
-            };
-            let mut engine =
-                ProjectEngine::open(&store, "p", bench_embedder(), EngineSettings::default())
-                    .unwrap();
-            let hits = engine.search(&query).unwrap();
-            assert_eq!(hits.len(), 10);
-            if role == "filtered" {
-                assert!(
-                    hits.iter()
-                        .all(|hit| hit.concept.namespace == Namespace::Document)
-                );
-            }
-            let elapsed = started.elapsed().as_micros();
-            // Checking the segment's digest against its body, which SQLite's
-            // open does not do: the gate judges the rest.
-            let verifying = Instant::now();
-            let bytes = fs::read(index).unwrap();
-            Digest::of(&bytes[44..]);
-            (elapsed, verifying.elapsed().as_micros())
-        }
-        other => panic!("unknown role {other}"),
-    };
-    println!("bench {role} {elapsed} {verifying}");
-}
-
-/// Fresh processes: SQLite's open plus one search, against the store's
-/// snapshot, segment loads, both legs and fusion. Checking a segment's digest
-/// against its body is the one thing SQLite's open does not do, so it is
-/// measured beside the rest and left out of the bound: the store's median
-/// without it must be at most 1.5× SQLite's at 1,000 and 5,000 passages, and
-/// one filtered search at 5,000 must work (SQLite's vec0 caps `k` at 4,096 on
-/// the full ranking a filter needs). Prints the medians.
-#[test]
-#[ignore = "a timing gate; run locally in release"]
-fn fresh_process_open_and_search_is_no_slower_than_sqlite() {
-    use std::process::Command;
-
+fn a_filtered_search_over_5_000_passages_ranks_every_match() {
     let scratch = Scratch::new();
-    let run = |root: &Path, role: &str, bundle: &Path, index: &Path| -> (u128, u128) {
-        let output = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "store::tests::search::bench_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("ARGOSY_BENCH_ROOT", root)
-            .env("ARGOSY_BENCH_ROLE", role)
-            .env("ARGOSY_BENCH_BUNDLE", bundle)
-            .env("ARGOSY_BENCH_INDEX", index)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{role}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let mut numbers = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("bench {role} ")))
-            .unwrap_or_else(|| panic!("no timing in {stdout}"))
-            .split_whitespace()
-            .map(|number| number.parse::<u128>().unwrap());
-        (numbers.next().unwrap(), numbers.next().unwrap_or_default())
+    let store = scratch.store();
+    let bundle = bench_bundle(5_000);
+    store
+        .commit_local_edits(
+            "p",
+            crate::package::pack_files(bundle.path())
+                .unwrap()
+                .into_iter()
+                .map(|file| Edit::Put {
+                    file,
+                    expect: Expect::Absent,
+                })
+                .collect(),
+        )
+        .unwrap();
+    let mut engine =
+        ProjectEngine::open(&store, "p", bench_embedder(), EngineSettings::default()).unwrap();
+    let built = engine.ensure_indexed(|_| {}).unwrap();
+    assert_eq!(built.passages, 5_000);
+    assert!(built.errors.is_empty(), "{built:?}");
+
+    let filter = Filter {
+        namespaces: Some(vec![Namespace::Document]),
+        ..Filter::default()
     };
-    let median = |mut samples: Vec<u128>| -> u128 {
-        samples.sort();
-        samples[samples.len() / 2]
-    };
-
-    let mut results = Vec::new();
-    for count in [1_000, 5_000] {
-        let root = scratch.0.join(format!("bench-{count}"));
-        fs::create_dir_all(&root).unwrap();
-        let bundle_dir = bench_bundle(count);
-        let ctx = ProjectContext::open(bundle_dir.path(), []).unwrap();
-        let mut sqlite = Index::new(
-            bench_embedder(),
-            SqliteVecStore::open(root.join("index.db")).unwrap(),
-        );
-        assert_eq!(sqlite.reconcile(&ctx).unwrap().passages, count);
-
-        let store = Store::open(root.join("store")).unwrap();
-        store
-            .commit_local_edits(
-                "p",
-                crate::package::pack_files(bundle_dir.path())
-                    .unwrap()
-                    .into_iter()
-                    .map(|file| Edit::Put {
-                        file,
-                        expect: Expect::Absent,
-                    })
-                    .collect(),
-            )
-            .unwrap();
-        let mut engine =
-            ProjectEngine::open(&store, "p", bench_embedder(), EngineSettings::default()).unwrap();
-        let built = engine.ensure_indexed(|_| {}).unwrap();
-        assert_eq!(built.passages, count);
-        assert!(built.errors.is_empty(), "{built:?}");
-        // The vectors segment, the larger of the local bundle's two.
-        let index = files_in(&store.project_dir("p").unwrap().join("index"), "idx")
-            .into_iter()
-            .max_by_key(|path| fs::metadata(path).unwrap().len())
-            .unwrap();
-
-        let (mut sqlite, mut store, mut verifying) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..7 {
-            let (elapsed, _) = run(&root, "sqlite", bundle_dir.path(), &index);
-            sqlite.push(elapsed);
-            let (elapsed, check) = run(&root, "store", bundle_dir.path(), &index);
-            store.push(elapsed);
-            verifying.push(check);
-        }
-        let (sqlite, store, verifying) = (median(sqlite), median(store), median(verifying));
-        eprintln!(
-            "{count} passages: sqlite {sqlite} µs, store {store} µs of which checking the \
-             segment's digest {verifying} µs"
-        );
-        if count == 5_000 {
-            let (filtered, check) = run(&root, "filtered", bundle_dir.path(), &index);
-            eprintln!(
-                "5,000 passages, filtered: store {filtered} µs ({check} µs of it the digest)"
-            );
-        }
-        results.push((count, sqlite, store, verifying));
-    }
-    for (count, sqlite, store, verifying) in results {
-        assert!(
-            store - verifying <= sqlite * 3 / 2,
-            "{count} passages: the store took {} µs against SQLite's {sqlite} µs, besides \
-             {verifying} µs checking the digest",
-            store - verifying
-        );
-    }
+    let hits = engine
+        .search(&Query {
+            text: BENCH_QUERY.to_string(),
+            k: EVERYTHING,
+            filter,
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 2_500);
+    assert!(
+        hits.iter()
+            .all(|hit| hit.concept.namespace == Namespace::Document)
+    );
+    let scores: Vec<f32> = hits.iter().map(|hit| hit.score).collect();
+    assert!(
+        scores.windows(2).all(|pair| pair[0] >= pair[1]),
+        "best first: {scores:?}"
+    );
+    let unfiltered = engine
+        .search(&Query::unscoped(BENCH_QUERY, EVERYTHING))
+        .unwrap();
+    assert_eq!(unfiltered.len(), 5_000);
 }

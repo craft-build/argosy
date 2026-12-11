@@ -1,4 +1,5 @@
-//! Pulling external argosies into a project or the global store.
+//! Where argosy keeps its state, and the git helpers that pulling, updating
+//! and syncing into the store share ([`crate::store::imports`]).
 //!
 //! Argosy data lives under the user's state dir ([`state_dir`]), never in
 //! the project tree: agents working the tree would just read the markdown
@@ -12,28 +13,14 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use serde::Serialize;
 
-use crate::bundle::Argosy;
-use crate::error::{IoSnafu, NotAnArgosySnafu, Result, ValidationSnafu};
+use crate::error::{IoSnafu, Result, ValidationSnafu};
 
 /// The checkout name of a project's local (writable) bundle: `<state>/projects/<slug>/default`.
 pub const LOCAL_ARGOSY_NAME: &str = "default";
 
-/// The derived index file inside a project's state directory: `<state>/projects/<slug>/index.db`.
-pub const INDEX_DB_NAME: &str = "index.db";
-
 /// The sidecar in a project's state-dir slot recording its canonical project
 /// root, so the catalog can map slots back to projects and flag stale ones.
 pub const SLOT_ROOT_FILE: &str = ".project-root";
-
-/// The sibling stamp `argosy pull` records beside every checkout: the SHA-256
-/// of the sidecar it verified, or `absent` when the book shipped none.
-///
-/// It lives outside the cloned tree, so tampering with the checkout — the
-/// sidecar rewritten or deleted included — is caught at the next open.
-pub const IMPORT_INTEGRITY_SUFFIX: &str = ".import-integrity";
-
-/// The stamp body for a checkout that shipped no integrity sidecar.
-const STAMP_NO_SIDECAR: &str = "absent";
 
 /// The user's argosy state root that every argosy path derives from:
 /// `$XDG_STATE_HOME/argosy`, `~/.local/state/argosy`, or on Windows
@@ -89,8 +76,9 @@ pub fn project_slug(project_root: impl AsRef<Path>) -> String {
     format!("{name}-{}", &digest[..8])
 }
 
-/// The directory holding a project's argosy state (local `default` bundle,
-/// pulled checkouts, derived `index.db`), never in the project tree.
+/// The directory holding a project's argosy state, never in the project tree:
+/// today only its `.project-root` sidecar; before the store, its bundle and
+/// checkouts, which [`crate::store::migrate`] brings over.
 pub fn project_argosy_dir(project_root: impl AsRef<Path>) -> Result<PathBuf> {
     Ok(project_argosy_dir_at(&state_dir()?, project_root))
 }
@@ -154,100 +142,6 @@ fn git_spawn_error(dest: &Path, err: std::io::Error) -> crate::error::Error {
         path: dest.to_path_buf(),
     }
     .into_error(err)
-}
-
-/// Clones the argosy at `url` into `<root>/<name>` via `git clone`, opens it,
-/// and verifies its integrity sidecar ([`crate::package::INTEGRITY_FILENAME`])
-/// before accepting the checkout.
-///
-/// All-or-nothing: a failed, non-bundle, or integrity-failing clone leaves no
-/// checkout behind.
-pub fn clone_as_checkout(url: &str, root: &Path, name: &str) -> Result<Argosy> {
-    ensure_checkout_target(url, root, name)?;
-    let dest = root.join(name);
-    clone_url_to(url, &dest)?;
-    accept_checkout(&dest)
-}
-
-/// [`clone_as_checkout`], but checking out `commit` (detached) instead of the
-/// remote's default-branch HEAD: the reproduction path for a pinned import.
-///
-/// All-or-nothing. When `commit` is not reachable in the fresh clone (it was
-/// force-pushed away upstream), the error says so rather than falling back
-/// to whatever the remote now serves.
-pub fn clone_as_checkout_at(url: &str, root: &Path, name: &str, commit: &str) -> Result<Argosy> {
-    ensure_checkout_target(url, root, name)?;
-    ensure_valid_commit_id(commit)?;
-    let dest = root.join(name);
-    clone_url_to(url, &dest)?;
-    // Detach before acceptance, so what is opened, verified, and stamped is
-    // the pinned tree, not the default branch.
-    if let Err(error) = git_in_dir(&dest, &["checkout", "--quiet", "--detach", commit]) {
-        let _ = fs::remove_dir_all(&dest);
-        return match error {
-            crate::error::Error::Validation { reason } => ValidationSnafu {
-                reason: format!(
-                    "pinned commit `{commit}` could not be checked out from `{url}` \
-                     (it may have been force-pushed away upstream): {reason}"
-                ),
-            }
-            .fail(),
-            other => Err(other),
-        };
-    }
-    accept_checkout(&dest)
-}
-
-/// The shared guards of every checkout-creating path: a URL git can take as
-/// a URL (never an option), a name that becomes a safe, non-colliding
-/// directory beside the others in the store, and no checkout there yet.
-fn ensure_checkout_target(url: &str, root: &Path, name: &str) -> Result<()> {
-    ensure!(
-        !url.is_empty() && !url.starts_with('-'),
-        ValidationSnafu {
-            reason: format!(
-                "invalid clone url `{url}`: pass a git URL or remote name, not an option"
-            )
-        }
-    );
-    ensure!(
-        is_safe_checkout_name(name),
-        ValidationSnafu {
-            reason: format!(
-                "invalid checkout name `{name}`: only [A-Za-z0-9._-] are allowed, it must \
-                 not start with `-` (it becomes the `argosy://` URI spelling and reaches \
-                 git as a path)"
-            )
-        }
-    );
-    ensure!(
-        name != LOCAL_ARGOSY_NAME,
-        ValidationSnafu {
-            reason: format!(
-                "checkout name `{LOCAL_ARGOSY_NAME}` is reserved for the project-local bundle (create it with `argosy init`, never `argosy pull`)"
-            )
-        }
-    );
-    ensure!(
-        name != crate::lockfile::LOCKFILE_NAME,
-        ValidationSnafu {
-            reason: format!(
-                "checkout name `{}` is reserved for the import lockfile",
-                crate::lockfile::LOCKFILE_NAME
-            )
-        }
-    );
-    let dest = root.join(name);
-    ensure!(
-        !dest.exists(),
-        ValidationSnafu {
-            reason: format!(
-                "checkout `{}` already exists; refusing to overwrite it",
-                dest.display()
-            )
-        }
-    );
-    Ok(())
 }
 
 /// True iff `commit` is a 40- or 64-hex-digit object id, so it can never be
@@ -314,140 +208,10 @@ pub(crate) fn clone_url_to(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Opens a fresh clone as an accepted checkout: it must be an argosy, its
-/// sidecar (when present) must verify, and the pull-time integrity stamp is
-/// written. Any failure removes the clone.
-fn accept_checkout(dest: &Path) -> Result<Argosy> {
-    match Argosy::open(dest) {
-        Ok(argosy) => {
-            // A missing sidecar is fine: never packaged, nothing to verify.
-            if sidecar_is_regular_file(dest)
-                && let Err(error) = crate::package::validate_integrity(dest)
-            {
-                let _ = fs::remove_dir_all(dest);
-                return Err(error);
-            }
-            // The stamp is what makes a *later* tamper with the cloned tree
-            // detectable.
-            if let Err(error) = write_import_integrity_stamp(dest) {
-                let _ = fs::remove_dir_all(dest);
-                return Err(error);
-            }
-            Ok(argosy)
-        }
-        Err(error) => {
-            let _ = fs::remove_dir_all(dest);
-            NotAnArgosySnafu {
-                path: dest.to_path_buf(),
-                reason: format!("the clone is not an argosy: {error:#}"),
-            }
-            .fail()
-        }
-    }
-}
-
-/// Whether an accepted checkout carries a verified sidecar: `"verified"` or
-/// `"no sidecar"`.
-pub fn integrity_status(checkout: &Path) -> &'static str {
-    if sidecar_is_regular_file(checkout) {
-        "verified"
-    } else {
-        "no sidecar"
-    }
-}
-
-/// The values [`integrity_status`] can return; also the allowed `integrity`
-/// spellings in an import lockfile entry.
+/// The allowed `integrity` spellings in an import lockfile entry: whether an
+/// import carried an integrity sidecar when it was pulled.
 pub fn integrity_status_strings() -> &'static [&'static str] {
     &["verified", "no sidecar"]
-}
-
-/// The pull-time stamp path beside a checkout: `<parent>/<name>.import-integrity`.
-pub fn import_integrity_stamp(checkout: &Path) -> PathBuf {
-    let name = checkout
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "checkout".to_string());
-    checkout.with_file_name(format!("{name}{IMPORT_INTEGRITY_SUFFIX}"))
-}
-
-/// Whether the integrity sidecar is present as a regular file.
-///
-/// Symlinks count as absent: a symlinked sidecar is in attacker-reachable
-/// space and must never be followed.
-pub(crate) fn sidecar_is_regular_file(checkout: &Path) -> bool {
-    std::fs::symlink_metadata(checkout.join(crate::package::INTEGRITY_FILENAME))
-        .is_ok_and(|m| m.file_type().is_file())
-}
-
-/// The stamp body for a freshly pulled `checkout`: the SHA-256 of its
-/// verified sidecar, or [`STAMP_NO_SIDECAR`] when it shipped none.
-fn stamp_body(checkout: &Path) -> Result<String> {
-    if !sidecar_is_regular_file(checkout) {
-        return Ok(STAMP_NO_SIDECAR.to_string());
-    }
-    let path = checkout.join(crate::package::INTEGRITY_FILENAME);
-    let bytes = fs::read(&path).context(IoSnafu { path })?;
-    Ok(crate::hash::sha256_hex(&bytes))
-}
-
-/// Writes the pull-time integrity stamp beside `checkout`, atomically
-/// (temp file + rename), so a crash mid-write cannot leave a truncated
-/// stamp that excludes a healthy import. Called only after the checkout
-/// was accepted.
-fn write_import_integrity_stamp(checkout: &Path) -> Result<()> {
-    let stamp = import_integrity_stamp(checkout);
-    let temp = stamp.with_extension("tmp");
-    let body = stamp_body(checkout)?;
-    if let Err(error) = fs::write(&temp, body.as_bytes())
-        .and_then(|()| fs::rename(&temp, &stamp))
-        .context(IoSnafu { path: temp.clone() })
-    {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    Ok(())
-}
-
-/// Verifies a checkout against its pull-time stamp ([`IMPORT_INTEGRITY_SUFFIX`]);
-/// `Err` means the checkout must be excluded from the active set — never served.
-///
-/// Unstamped checkouts follow the standing rule: a present sidecar is verified,
-/// an absent one means nothing was ever packaged.
-pub fn verify_import_integrity(checkout: &Path) -> std::result::Result<(), String> {
-    let repull = "remove the checkout and `argosy pull` it again";
-    let stamp = fs::read_to_string(import_integrity_stamp(checkout))
-        .ok()
-        .map(|s| s.trim().to_string());
-    let sidecar_path = checkout.join(crate::package::INTEGRITY_FILENAME);
-    match (stamp.as_deref(), sidecar_is_regular_file(checkout)) {
-        (None, false) => Ok(()),
-        (None, true) => crate::package::validate_integrity(checkout)
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}")),
-        (Some(STAMP_NO_SIDECAR), false) => Ok(()),
-        (Some(STAMP_NO_SIDECAR), true) => Err(format!(
-            "an integrity sidecar appeared after `argosy pull` (the book was pulled without \
-             one); {repull}"
-        )),
-        (Some(expected), true) => {
-            let bytes = fs::read(&sidecar_path)
-                .map_err(|e| format!("cannot read the integrity sidecar: {e}"))?;
-            if crate::hash::sha256_hex(&bytes) != expected {
-                return Err(format!(
-                    "the integrity sidecar changed since `argosy pull` (rewritten or \
-                     re-committed upstream); {repull}"
-                ));
-            }
-            crate::package::validate_integrity(checkout)
-                .map(|_| ())
-                .map_err(|e| format!("{e:#}"))
-        }
-        (Some(_), false) => Err(format!(
-            "the integrity sidecar is missing — it was verified when the book was pulled, so \
-             the checkout changed underneath it; {repull}"
-        )),
-    }
 }
 
 /// The commit a checkout's git metadata resolves to, if any — the provenance
@@ -483,17 +247,6 @@ pub fn checkout_head_commit(checkout: &Path) -> Option<String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Pinned updates and removal
-//
-
-/// The store-root directory holding update scratch: the verified candidate
-/// while an update waits for confirmation, and the set-aside previous
-/// checkout during the swap. Its children are never direct
-/// `argosy.md`-bearing subdirectories of the store, so checkout discovery
-/// (sessions and the catalog alike) cannot enumerate them as imports.
-pub const SCRATCH_DIR: &str = ".updates";
-
 /// The namespaces whose changes steer agents directly; a pin moves only
 /// after the importer has reviewed the diff of these.
 pub const REVIEW_NAMESPACES: [&str; 2] = ["skill", "styleguide"];
@@ -517,19 +270,19 @@ impl ChangeCounts {
     }
 }
 
-/// What preparing an update found: the change between the checkout's pinned
+/// What preparing an update found: the change between the import's pinned
 /// commit and what its tracked ref resolves to now, with the diff an
 /// importer must review.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpdatePlan {
-    /// The checkout name being updated.
+    /// The import's name, as its scope lists it.
     pub name: String,
     /// The URL the candidate was cloned from.
     pub url: String,
     /// The ref the update followed to find `to_commit`.
     pub reference: String,
-    /// The checkout's current commit (`None` when it carries no git
-    /// metadata — a plain tree).
+    /// The commit the import is pinned to (`None` for an import without a
+    /// pin, which a store never lists).
     pub from_commit: Option<String>,
     /// The commit the tracked ref resolves to now.
     pub to_commit: String,
@@ -543,235 +296,11 @@ pub struct UpdatePlan {
     pub review_diff: String,
 }
 
-/// The outcome of [`prepare_update`].
-#[derive(Debug)]
-pub enum PreparedUpdate {
-    /// The tracked ref already resolves to the checkout's commit; the plan
-    /// is filled in but there is nothing to apply.
-    UpToDate(UpdatePlan),
-    /// A verified candidate sits beside the live checkout. Show
-    /// [`Update::plan`], get the importer's confirmation, then
-    /// [`Update::apply`]. Dropping the `Update` without applying it
-    /// deletes the candidate and changes nothing.
-    Ready(Update),
-}
-
-/// A prepared update holding its verified candidate checkout. The live
-/// checkout is never touched until [`Update::apply`] succeeds.
-#[derive(Debug)]
-pub struct Update {
-    root: PathBuf,
-    name: String,
-    candidate: PathBuf,
-    plan: UpdatePlan,
-}
-
-impl Drop for Update {
-    fn drop(&mut self) {
-        // A no-op once `apply` renamed the candidate into place.
-        discard_checkout(&self.candidate);
-    }
-}
-
-/// Best-effort removal of a scratch checkout: its directory and the
-/// integrity stamp written beside it.
-fn discard_checkout(path: &Path) {
-    let _ = fs::remove_dir_all(path);
-    let _ = fs::remove_file(import_integrity_stamp(path));
-}
-
-impl Update {
-    /// The prepared plan: what changed, and the diff to review.
-    pub fn plan(&self) -> &UpdatePlan {
-        &self.plan
-    }
-
-    /// Moves the pin: the live checkout is set aside, the verified
-    /// candidate takes its place, and the pull-time integrity stamp is
-    /// rewritten for the new tree. Any failure restores the previous
-    /// checkout; the candidate is always cleaned up.
-    pub fn apply(self) -> Result<UpdatePlan> {
-        let current = self.root.join(&self.name);
-        let scratch = self.root.join(SCRATCH_DIR);
-        fs::create_dir_all(&scratch).context(IoSnafu {
-            path: scratch.clone(),
-        })?;
-        let backup = scratch.join(format!("{}.replaced-{}", self.name, std::process::id()));
-        // A stale backup from an interrupted run must not block the rename.
-        let _ = fs::remove_dir_all(&backup);
-        fs::rename(&current, &backup).context(IoSnafu {
-            path: current.clone(),
-        })?;
-        if let Err(error) = fs::rename(&self.candidate, &current) {
-            let failure = IoSnafu {
-                path: self.candidate.clone(),
-            }
-            .into_error(error);
-            if fs::rename(&backup, &current).is_ok() {
-                return Err(failure);
-            }
-            return ValidationSnafu {
-                reason: format!(
-                    "swapping the updated checkout in failed and the previous checkout \
-                     could not be restored; both `{}` and `{}` remain on disk — inspect \
-                     them before retrying",
-                    backup.display(),
-                    current.display()
-                ),
-            }
-            .fail();
-        }
-        if let Err(error) = write_import_integrity_stamp(&current) {
-            // The candidate is in place but unstamped; restore the old tree.
-            let _ = fs::remove_dir_all(&current);
-            let _ = fs::rename(&backup, &current);
-            return Err(error);
-        }
-        let _ = fs::remove_dir_all(&backup);
-        // The plan cannot move out of a Drop-holding self.
-        Ok(self.plan.clone())
-    }
-}
-
-/// Prepares an update of the checkout `name` in store `root`: resolves the
-/// tracked `reference` at `url`, clones the candidate beside the live
-/// checkout, verifies it exactly as `pull` would, and diffs the two trees.
-/// Nothing on the live checkout changes until [`Update::apply`].
-pub fn prepare_update(
-    root: &Path,
-    name: &str,
-    url: &str,
-    reference: &str,
-) -> Result<PreparedUpdate> {
-    ensure!(
-        !url.is_empty() && !url.starts_with('-'),
-        ValidationSnafu {
-            reason: format!("invalid url `{url}`: pass a git URL or remote name, not an option"),
-        }
-    );
-    ensure!(
-        !reference.is_empty() && !reference.starts_with('-'),
-        ValidationSnafu {
-            reason: format!(
-                "invalid ref `{reference}`: pass a branch, tag, or `HEAD`, not an option"
-            ),
-        }
-    );
-    ensure!(
-        is_safe_checkout_name(name) && name != LOCAL_ARGOSY_NAME,
-        ValidationSnafu {
-            reason: format!(
-                "invalid checkout name `{name}`: only [A-Za-z0-9._-] are allowed and it \
-                 must not start with `-`"
-            )
-        }
-    );
-    let current = root.join(name);
-    ensure!(
-        crate::bundle::is_real_dir(&current),
-        ValidationSnafu {
-            reason: format!("no checkout `{}` in `{}` to update", name, root.display())
-        }
-    );
-    let to_commit = resolve_remote_commit(url, reference)?;
-    let from_commit = checkout_head_commit(&current);
-    let up_to_date = from_commit.as_deref() == Some(to_commit.as_str());
-    let plan_of = |counts: ChangeCounts, review_diff: String| UpdatePlan {
-        name: name.to_string(),
-        url: url.to_string(),
-        reference: reference.to_string(),
-        from_commit: from_commit.clone(),
-        to_commit: to_commit.clone(),
-        up_to_date,
-        counts,
-        review_diff,
-    };
-    if up_to_date {
-        return Ok(PreparedUpdate::UpToDate(plan_of(
-            ChangeCounts::default(),
-            String::new(),
-        )));
-    }
-
-    sweep_scratch(root, name)?;
-    let candidate = unique_sibling(&root.join(SCRATCH_DIR), name, ".update-")?;
-    let cleanup_candidate = candidate.clone();
-    let prepared = (|| -> Result<Update> {
-        clone_url_to(url, &candidate)?;
-        let pin = to_commit.as_str();
-        if let Err(error) = git_in_dir(&candidate, &["checkout", "--quiet", "--detach", pin]) {
-            return Err(match error {
-                crate::error::Error::Validation { reason } => ValidationSnafu {
-                    reason: format!(
-                        "commit `{pin}` could not be checked out from `{url}` (it may have \
-                         been force-pushed away upstream): {reason}"
-                    ),
-                }
-                .build(),
-                other => other,
-            });
-        }
-        accept_checkout(&candidate)?;
-        let counts = change_counts(&current, &candidate)?;
-        let review_diff = review_diff(root, name, &candidate)?;
-        Ok(Update {
-            root: root.to_path_buf(),
-            name: name.to_string(),
-            candidate,
-            plan: plan_of(counts, review_diff),
-        })
-    })();
-    match prepared {
-        Ok(update) => Ok(PreparedUpdate::Ready(update)),
-        Err(error) => {
-            discard_checkout(&cleanup_candidate);
-            Err(error)
-        }
-    }
-}
-
-/// True iff `name` is a usable checkout directory name: a safe bundle
-/// name that additionally never starts with `-`, because checkout names
-/// reach git as path arguments during updates.
+/// True iff `name` is a usable import name: a safe bundle name that
+/// additionally never starts with `-`, since it reaches git as a path
+/// argument while its content is fetched.
 pub fn is_safe_checkout_name(name: &str) -> bool {
     crate::bundle::is_safe_bundle_name(name) && !name.starts_with('-')
-}
-
-/// A fresh, unclaimed sibling path of `root/<name>`: `<name><suffix><pid>`
-/// (plus a counter on collision), for update candidates and swap backups
-/// under [`SCRATCH_DIR`].
-fn unique_sibling(root: &Path, name: &str, suffix: &str) -> Result<PathBuf> {
-    for counter in 0.. {
-        let candidate = root.join(format!("{name}{suffix}{}", std::process::id() + counter));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    unreachable!("an unclaimed sibling is found within u32 iterations")
-}
-
-/// Deletes this checkout's scratch from interrupted earlier updates:
-/// `.updates/<name>.update-*` candidates and `.updates/<name>.replaced-*`
-/// backups. A backup orphaned mid-swap is safe to drop — the pin still
-/// names the commit the old tree carried.
-fn sweep_scratch(root: &Path, name: &str) -> Result<()> {
-    let scratch = root.join(SCRATCH_DIR);
-    let Ok(entries) = fs::read_dir(&scratch) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        let stale = file_name.starts_with(&format!("{name}.update-"))
-            || file_name.starts_with(&format!("{name}.replaced-"));
-        if stale {
-            let path = entry.path();
-            if path.is_dir() {
-                fs::remove_dir_all(&path).context(IoSnafu { path })?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Resolves `reference` at `url` to a commit id via `git ls-remote`,
@@ -972,118 +501,6 @@ fn git_dir_of(checkout: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Deletes the checkout `name` from store `root` together with its
-/// integrity stamp, returning the removed path. Works on broken checkouts
-/// too — removing a tampered import to re-pull it is the documented repair
-/// path, so no argosy.md is required.
-pub fn remove_checkout(root: &Path, name: &str) -> Result<PathBuf> {
-    ensure!(
-        is_safe_checkout_name(name),
-        ValidationSnafu {
-            reason: format!(
-                "invalid checkout name `{name}`: only [A-Za-z0-9._-] are allowed and it \
-                 must not start with `-`"
-            )
-        }
-    );
-    ensure!(
-        name != LOCAL_ARGOSY_NAME,
-        ValidationSnafu {
-            reason: format!(
-                "`{LOCAL_ARGOSY_NAME}` is the project-local bundle, not an import; \
-                 delete its directory by hand if that is really intended"
-            )
-        }
-    );
-    ensure!(
-        name != crate::lockfile::LOCKFILE_NAME,
-        ValidationSnafu {
-            reason: format!(
-                "`{}` is the import lockfile, not a checkout",
-                crate::lockfile::LOCKFILE_NAME
-            )
-        }
-    );
-    let dest = root.join(name);
-    ensure!(
-        dest.symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_dir()),
-        ValidationSnafu {
-            reason: format!(
-                "no checkout `{}` in `{}` (a symlink is never a checkout)",
-                name,
-                root.display()
-            )
-        }
-    );
-    fs::remove_dir_all(&dest).context(IoSnafu { path: dest.clone() })?;
-    let stamp = import_integrity_stamp(&dest);
-    if stamp.exists() {
-        fs::remove_file(&stamp).context(IoSnafu { path: stamp })?;
-    }
-    Ok(dest)
-}
-
-/// Every regular file under `root`, as sorted paths relative to it, with a
-/// content hash per file. `.git/` and `.argosy/` directories are skipped at
-/// any depth: they are git's own state and derived caches.
-fn file_hashes(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, String>> {
-    fn walk(
-        dir: &Path,
-        rel: &Path,
-        out: &mut std::collections::BTreeMap<PathBuf, String>,
-    ) -> Result<()> {
-        for entry in fs::read_dir(dir).context(IoSnafu {
-            path: dir.to_path_buf(),
-        })? {
-            let entry = entry.context(IoSnafu {
-                path: dir.to_path_buf(),
-            })?;
-            let name = entry.file_name();
-            let path = entry.path();
-            let file_type = entry.file_type().context(IoSnafu { path: path.clone() })?;
-            if file_type.is_dir() {
-                if name == ".git" || name == ".argosy" {
-                    continue;
-                }
-                walk(&path, &rel.join(&name), out)?;
-            } else if file_type.is_file() {
-                let bytes = fs::read(&path).context(IoSnafu { path: path.clone() })?;
-                out.insert(rel.join(&name), crate::hash::sha256_hex(&bytes));
-            }
-        }
-        Ok(())
-    }
-    let mut out = std::collections::BTreeMap::new();
-    if root.is_dir() {
-        walk(root, Path::new(""), &mut out)?;
-    }
-    Ok(out)
-}
-
-/// Counts changed files between two trees (added, removed, or content
-/// changed), bucketed by review namespace.
-fn change_counts(old: &Path, new: &Path) -> Result<ChangeCounts> {
-    let old_files = file_hashes(old)?;
-    let new_files = file_hashes(new)?;
-    let mut counts = ChangeCounts::default();
-    for (rel, old_hash) in &old_files {
-        let changed = match new_files.get(rel) {
-            Some(new_hash) => new_hash != old_hash,
-            None => true,
-        };
-        if changed {
-            counts.bump(rel);
-        }
-    }
-    for rel in new_files.keys() {
-        if !old_files.contains_key(rel) {
-            counts.bump(rel);
-        }
-    }
-    Ok(counts)
-}
-
 impl ChangeCounts {
     /// Counts one changed file into its bucket, by first path component.
     pub(crate) fn bump(&mut self, rel: &Path) {
@@ -1097,72 +514,6 @@ impl ChangeCounts {
             _ => self.other += 1,
         }
     }
-}
-
-/// The unified diff of the review namespaces between the checkout `name`
-/// and the candidate `candidate` (both siblings under `root`), computed
-/// tree against tree so it still works when upstream rewrote history and
-/// the old commit no longer exists in the candidate's object store.
-fn review_diff(root: &Path, name: &str, candidate: &Path) -> Result<String> {
-    // Path spellings relative to the store root, so `git diff --no-index`
-    // (cwd = root) can name both trees.
-    let candidate_rel = candidate.strip_prefix(root).unwrap_or(candidate);
-    let mut out = String::new();
-    for ns in REVIEW_NAMESPACES {
-        let old_arg = format!("{name}/{ns}");
-        let new_arg = candidate_rel.join(ns).display().to_string();
-        let old_dir = root.join(&old_arg);
-        let new_dir = root.join(&new_arg);
-        match (old_dir.is_dir(), new_dir.is_dir()) {
-            (true, true) => {
-                let output = Command::new("git")
-                    .args(["diff", "--no-index"])
-                    .arg(&old_arg)
-                    .arg(&new_arg)
-                    .current_dir(root)
-                    .output()
-                    .context(IoSnafu {
-                        path: root.to_path_buf(),
-                    })?;
-                match output.status.code() {
-                    Some(0) => {}
-                    Some(1) => out.push_str(&normalize_diff_paths(
-                        &String::from_utf8_lossy(&output.stdout),
-                        &old_arg,
-                        &new_arg,
-                        ns,
-                    )),
-                    _ => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        return ValidationSnafu {
-                            reason: format!(
-                                "`git diff --no-index {old_arg} {new_arg}` failed: {}",
-                                stderr.trim()
-                            ),
-                        }
-                        .fail();
-                    }
-                }
-            }
-            (false, true) => {
-                let added = file_hashes(&new_dir).map(|files| files.len()).unwrap_or(0);
-                out.push_str(&format!(
-                    "## {ns}/ appears in the new commit and not in the current \
-                     checkout ({added} file{} added wholesale)\n",
-                    if added == 1 { "" } else { "s" }
-                ));
-            }
-            (true, false) => {
-                let removed = file_hashes(&old_dir).map(|files| files.len()).unwrap_or(0);
-                out.push_str(&format!(
-                    "## {ns}/ is removed wholesale in the new commit ({removed} file{})\n",
-                    if removed == 1 { "" } else { "s" }
-                ));
-            }
-            (false, false) => {}
-        }
-    }
-    Ok(out)
 }
 
 /// Rewrites the path spellings of a `git diff --no-index` run into
@@ -1251,18 +602,6 @@ mod tests {
         assert!(matches!(err, crate::error::Error::Io { .. }), "got {err:?}");
     }
 
-    /// `--upload-pack=<cmd>` and `ext::` transports execute commands.
-    #[test]
-    fn clone_as_checkout_refuses_option_like_urls() {
-        for bad in ["--upload-pack=touch /tmp/pwned", "-", ""] {
-            let err = clone_as_checkout(bad, Path::new("/tmp/none"), "name").unwrap_err();
-            assert!(
-                err.to_string().contains("invalid clone url"),
-                "{bad:?}: {err}"
-            );
-        }
-    }
-
     #[cfg(not(windows))]
     #[test]
     fn home_state_base_is_posix_local_state() {
@@ -1343,218 +682,12 @@ mod tests {
     }
 
     #[test]
-    fn clone_pulls_a_bundle_into_a_named_checkout() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        git_repo(&repo);
-        let root = tmp.path().join("state/projects/craft-1a2b3c4d");
-
-        let argosy = clone_as_checkout(repo.to_str().unwrap(), &root, "company-rules").unwrap();
-
-        assert_eq!(argosy.manifest().name(), "remote-rules");
-        assert_eq!(argosy.manifest().argosy_version().to_string(), "1.2.0");
-        assert!(root.join("company-rules/argosy.md").is_file());
-    }
-
-    #[test]
-    fn clone_refuses_an_existing_checkout_and_bad_names() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("store");
-        fs::create_dir_all(root.join("taken")).unwrap();
-
-        let err = clone_as_checkout("irrelevant", &root, "taken").unwrap_err();
-        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
-
-        let err = clone_as_checkout("irrelevant", &root, "bad name").unwrap_err();
-        assert!(err.to_string().contains("invalid checkout name"), "{err}");
-
-        let err = clone_as_checkout("irrelevant", &root, LOCAL_ARGOSY_NAME).unwrap_err();
-        assert!(err.to_string().contains("reserved"), "{err}");
-        assert!(!root.join(LOCAL_ARGOSY_NAME).exists(), "nothing created");
-    }
-
-    #[test]
-    fn clone_of_a_non_argosy_repo_leaves_no_checkout() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("plain-repo");
-        fs::create_dir_all(&repo).unwrap();
-        for (args, pwd) in [
-            (vec!["init", "--quiet"], repo.clone()),
-            (
-                vec![
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "commit",
-                    "--quiet",
-                    "--allow-empty",
-                    "-m",
-                    "x",
-                ],
-                repo.clone(),
-            ),
-        ] {
-            let out = Command::new("git")
-                .args(&args)
-                .current_dir(pwd)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        }
-
-        let root = tmp.path().join("store");
-        let err = clone_as_checkout(repo.to_str().unwrap(), &root, "notargosy").unwrap_err();
-
-        assert!(err.to_string().contains("not an argosy"), "{err}");
-        assert!(!root.join("notargosy").exists(), "partial checkout removed");
-    }
-
-    /// Builds a repo from a *packaged* bundle, so clones carry a sidecar.
-    fn packaged_repo(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        let source = tempfile::tempdir().unwrap();
-        fs::write(
-            source.path().join("argosy.md"),
-            "---\ntype: Argosy Manifest\nname: remote-rules\nargosy_version: \"1.2.0\"\n---\n# remote-rules\n",
-        )
-        .unwrap();
-        fs::create_dir_all(source.path().join("document")).unwrap();
-        fs::write(source.path().join("document/guide.md"), "Guide.\n").unwrap();
-        crate::package::package(
-            &crate::bundle::Argosy::open(source.path()).unwrap(),
-            dir,
-            &crate::package::PackageOptions::default(),
-        )
-        .unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        };
-        git(&["init", "--quiet", "-b", "main"]);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "--quiet",
-            "-m",
-            "x",
-        ]);
-    }
-
-    #[test]
-    fn clone_accepts_a_repo_whose_sidecar_matches_its_contents() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("pkg-repo");
-        packaged_repo(&repo);
-        let root = tmp.path().join("store");
-
-        let argosy = clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
-
-        assert_eq!(argosy.manifest().name(), "remote-rules");
-        assert_eq!(integrity_status(&root.join("shared")), "verified");
-    }
-
-    #[test]
-    fn pull_records_an_integrity_stamp_beside_the_checkout() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("pkg-repo");
-        packaged_repo(&repo);
-        let root = tmp.path().join("store");
-
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
-
-        // The stamp is the importer's record of the verified sidecar, outside the clone.
-        let stamp = fs::read_to_string(import_integrity_stamp(&root.join("shared"))).unwrap();
-        let sidecar =
-            fs::read(root.join("shared").join(crate::package::INTEGRITY_FILENAME)).unwrap();
-        assert_eq!(stamp, crate::hash::sha256_hex(&sidecar));
-        assert_eq!(stamp.len(), 64, "a sha256 hex digest: {stamp}");
-
-        assert!(verify_import_integrity(&root.join("shared")).is_ok());
-    }
-
-    #[test]
-    fn a_sidecarless_pull_stamps_absent() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        git_repo(&repo); // hand-rolled: no sidecar
-        let root = tmp.path().join("store");
-
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
-
-        let stamp = fs::read_to_string(import_integrity_stamp(&root.join("shared"))).unwrap();
-        assert_eq!(stamp, "absent");
-        assert!(verify_import_integrity(&root.join("shared")).is_ok());
-    }
-
-    #[test]
-    fn clone_refuses_a_tampered_sidecar_and_leaves_no_checkout() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("pkg-repo");
-        packaged_repo(&repo);
-        // Tamper after the commit — this is what a rug-pulled repo looks like.
-        fs::write(repo.join("document/guide.md"), "Injected.\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        };
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "--quiet",
-            "-m",
-            "tamper",
-        ]);
-        let root = tmp.path().join("store");
-
-        let err = clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap_err();
-
-        assert!(
-            err.to_string().contains("integrity"),
-            "error names the integrity failure: {err}"
-        );
-        assert!(
-            !root.join("shared").exists(),
-            "refused clone leaves nothing"
-        );
-    }
-
-    #[test]
-    fn a_clone_without_a_sidecar_is_accepted_with_nothing_to_verify() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        git_repo(&repo); // hand-rolled: no sidecar
-        let root = tmp.path().join("store");
-
-        let argosy = clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
-
-        assert_eq!(argosy.manifest().name(), "remote-rules");
-        assert_eq!(integrity_status(&root.join("shared")), "no sidecar");
-    }
-
-    #[test]
     fn a_clone_reports_its_head_commit() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         git_repo(&repo);
         let root = tmp.path().join("store");
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
+        clone_url_to(repo.to_str().unwrap(), &root.join("shared")).unwrap();
 
         let commit = checkout_head_commit(&root.join("shared")).unwrap();
         assert_eq!(commit.len(), 40, "a sha1 object id: {commit}");
@@ -1577,7 +710,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         git_repo(&repo);
         let root = tmp.path().join("store");
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
+        clone_url_to(repo.to_str().unwrap(), &root.join("shared")).unwrap();
 
         // After a server-side repack the branch lives only in packed-refs.
         let git_dir = root.join("shared/.git");
@@ -1607,7 +740,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         git_repo(&repo);
         let root = tmp.path().join("store");
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
+        clone_url_to(repo.to_str().unwrap(), &root.join("shared")).unwrap();
         let out = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(root.join("shared"))
@@ -1690,271 +823,12 @@ mod tests {
     }
 
     #[test]
-    fn update_previews_the_review_diff_and_moves_the_pin() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
-        let first = head_sha(&repo);
-
-        // Upstream moves: a skill edit, a new rule, and a document change.
-        fs::write(repo.join("skill/one.md"), "new line\n").unwrap();
-        fs::create_dir_all(repo.join("styleguide")).unwrap();
-        fs::write(repo.join("styleguide/rule.md"), "# rule\n").unwrap();
-        fs::write(repo.join("argosy.md.new"), "scratch\n").unwrap();
-        fs::remove_file(repo.join("argosy.md.new")).unwrap();
-        fs::create_dir_all(repo.join("document")).unwrap();
-        fs::write(repo.join("document/guide.md"), "Guide.\n").unwrap();
-        commit_all(&repo, "two");
-        let second = head_sha(&repo);
-
-        let prepared = prepare_update(&root, "shared", &url, "main").unwrap();
-        let PreparedUpdate::Ready(update) = prepared else {
-            panic!("a moved ref must prepare a Ready update");
-        };
-        let plan = update.plan();
-        assert_eq!(plan.from_commit.as_deref(), Some(first.as_str()));
-        assert_eq!(plan.to_commit, second);
-        assert!(!plan.up_to_date);
-        assert_eq!(plan.counts.skill, 1, "{:?}", plan.counts);
-        assert_eq!(plan.counts.styleguide, 1, "{:?}", plan.counts);
-        assert_eq!(plan.counts.other, 1, "{:?}", plan.counts);
-        assert!(
-            plan.review_diff.contains("skill/one.md"),
-            "{}",
-            plan.review_diff
-        );
-        // `styleguide/` did not exist before, so it reports wholesale.
-        assert!(
-            plan.review_diff
-                .contains("## styleguide/ appears in the new commit"),
-            "{}",
-            plan.review_diff
-        );
-        // Headers name book paths, not state-dir scratch directories.
-        assert!(
-            !plan.review_diff.contains(".update-"),
-            "no scratch paths leak into headers: {}",
-            plan.review_diff
-        );
-
-        let applied = update.apply().unwrap();
-        assert_eq!(applied.to_commit, second);
-        assert_eq!(
-            checkout_head_commit(&root.join("shared")).as_deref(),
-            Some(second.as_str())
-        );
-        assert!(verify_import_integrity(&root.join("shared")).is_ok());
-        let leftovers: Vec<String> = fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("shared.update-") || n.starts_with("shared.replaced-"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no candidate or backup dirs: {leftovers:?}"
-        );
-
-        // The ref has not moved again: preparing once more is UpToDate.
-        match prepare_update(&root, "shared", &url, "main").unwrap() {
-            PreparedUpdate::UpToDate(plan) => assert!(plan.up_to_date),
-            PreparedUpdate::Ready(_) => panic!("no change left to apply"),
-        }
-    }
-
-    #[test]
-    fn dropping_a_prepared_update_changes_nothing() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
-        let pinned = head_sha(&repo);
-
-        fs::write(repo.join("skill/one.md"), "new line\n").unwrap();
-        commit_all(&repo, "two");
-
-        let prepared = prepare_update(&root, "shared", &url, "main").unwrap();
-        let PreparedUpdate::Ready(update) = prepared else {
-            panic!("expected a Ready update");
-        };
-        drop(update);
-
-        assert_eq!(
-            checkout_head_commit(&root.join("shared")).as_deref(),
-            Some(pinned.as_str()),
-            "the pin did not move"
-        );
-        let leftovers: Vec<String> = fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("shared.update-") || n.starts_with("shared.replaced-"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "candidate cleaned on drop: {leftovers:?}"
-        );
-    }
-
-    #[test]
-    fn update_refuses_a_tampered_candidate_and_keeps_the_old_checkout() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("pkg-repo");
-        packaged_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(repo.to_str().unwrap(), &root, "shared").unwrap();
-
-        // Upstream commits content that disagrees with its own sidecar.
-        fs::write(repo.join("document/guide.md"), "Injected.\n").unwrap();
-        commit_all(&repo, "tamper");
-
-        let err = prepare_update(&root, "shared", repo.to_str().unwrap(), "main").unwrap_err();
-        assert!(err.to_string().contains("integrity"), "{err}");
-
-        // The live checkout is untouched and still verifies.
-        assert!(verify_import_integrity(&root.join("shared")).is_ok());
-        let leftovers: Vec<String> = fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("shared.update-") || n.starts_with("shared.replaced-"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "refused candidate removed: {leftovers:?}"
-        );
-    }
-
-    #[test]
-    fn update_diffs_trees_so_a_force_push_cannot_hide_the_change() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
-
-        // Rewrite history so the old commit is unreachable upstream.
-        fs::write(repo.join("skill/one.md"), "rewritten\n").unwrap();
-        commit_all(&repo, "two");
-        run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "--quiet",
-                "--amend",
-                "-m",
-                "rewritten history",
-            ],
-        );
-
-        let prepared = prepare_update(&root, "shared", &url, "main").unwrap();
-        let PreparedUpdate::Ready(update) = prepared else {
-            panic!("a rewritten remote must still prepare a Ready update");
-        };
-        let plan = update.plan();
-        assert!(
-            plan.review_diff.contains("skill/one.md"),
-            "{}",
-            plan.review_diff
-        );
-        assert_eq!(plan.counts.skill, 1, "{:?}", plan.counts);
-        assert_ne!(plan.from_commit.as_deref(), Some(plan.to_commit.as_str()));
-        update.apply().unwrap();
-        assert!(verify_import_integrity(&root.join("shared")).is_ok());
-    }
-
-    #[test]
-    fn clone_at_a_pin_reproduces_the_pinned_commit() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let first = head_sha(&repo);
-        fs::write(repo.join("skill/one.md"), "second\n").unwrap();
-        commit_all(&repo, "two");
-
-        let root = tmp.path().join("store");
-        let argosy = clone_as_checkout_at(&url, &root, "shared", &first).unwrap();
-
-        assert_eq!(argosy.manifest().name(), "remote-rules");
-        assert_eq!(
-            checkout_head_commit(&root.join("shared")).as_deref(),
-            Some(first.as_str()),
-            "the pin wins over the remote's HEAD"
-        );
-    }
-
-    #[test]
-    fn clone_at_a_vanished_pin_fails_loudly() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let first = head_sha(&repo);
-        // Orphan branch: `first` leaves the fetched history entirely.
-        run_git(&repo, &["checkout", "--quiet", "--orphan", "fresh"]);
-        fs::write(repo.join("skill/one.md"), "unrelated\n").unwrap();
-        commit_all(&repo, "unrelated");
-        run_git(&repo, &["branch", "-D", "main"]);
-        // A local clone hardlinks every object, reachable or not; prune so
-        // the vanished pin is genuinely absent.
-        run_git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
-        run_git(&repo, &["gc", "--quiet", "--prune=now"]);
-
-        let root = tmp.path().join("store");
-        let err = clone_as_checkout_at(&url, &root, "shared", &first).unwrap_err();
-
-        assert!(
-            err.to_string().contains("force-pushed"),
-            "the error explains the rug-pull shape: {err}"
-        );
-        assert!(!root.join("shared").exists(), "nothing left behind");
-    }
-
-    #[test]
-    fn remove_checkout_deletes_the_dir_and_its_stamp() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
-        assert!(import_integrity_stamp(&root.join("shared")).exists());
-
-        let removed = remove_checkout(&root, "shared").unwrap();
-
-        assert_eq!(removed, root.join("shared"));
-        assert!(!root.join("shared").exists());
-        assert!(!import_integrity_stamp(&root.join("shared")).exists());
-    }
-
-    #[test]
-    fn remove_checkout_refuses_reserved_and_missing_names() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("store");
-        fs::create_dir_all(&root).unwrap();
-
-        let err = remove_checkout(&root, LOCAL_ARGOSY_NAME).unwrap_err();
-        assert!(err.to_string().contains("project-local bundle"), "{err}");
-
-        let err = remove_checkout(&root, crate::lockfile::LOCKFILE_NAME).unwrap_err();
-        assert!(err.to_string().contains("lockfile"), "{err}");
-
-        let err = remove_checkout(&root, "nope").unwrap_err();
-        assert!(err.to_string().contains("no checkout"), "{err}");
-
-        let err = remove_checkout(&root, "bad/name").unwrap_err();
-        assert!(err.to_string().contains("invalid checkout name"), "{err}");
-    }
-
-    #[test]
     fn checkout_remote_reads_origin_and_tracking_branch() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         let url = book_repo(&repo);
         let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
+        clone_url_to(&url, &root.join("shared")).unwrap();
 
         let (found_url, reference) = checkout_remote(&root.join("shared")).unwrap();
 
@@ -2020,106 +894,24 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_update_candidate_is_invisible_to_checkout_discovery() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let project = tmp.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let state = tmp.path().join("state");
-        let root = crate::pull::project_argosy_dir_at(&state, &project);
-
-        // A local bundle with a manifest name distinct from the import's.
-        let local = root.join(LOCAL_ARGOSY_NAME);
-        fs::create_dir_all(&local).unwrap();
-        fs::write(
-            local.join("argosy.md"),
-            "---\ntype: Argosy Manifest\nname: local-book\nargosy_version: \"1.0.0\"\n---\n# local\n",
-        )
-        .unwrap();
-
-        clone_as_checkout(&url, &root, "shared").unwrap();
-        fs::write(repo.join("skill/one.md"), "new line\n").unwrap();
-        commit_all(&repo, "two");
-
-        let prepared = prepare_update(&root, "shared", &url, "main").unwrap();
-        let PreparedUpdate::Ready(update) = prepared else {
-            panic!("expected a Ready update");
-        };
-
-        // While the update waits for confirmation the project still opens:
-        // the candidate lives under `.updates/`, not the store root, so it
-        // cannot surface as a duplicate-manifest import.
-        let context =
-            crate::context::ProjectContext::open_project_with_state(&project, &state).unwrap();
-        assert_eq!(context.imported().count(), 1);
-
-        drop(update);
-        let context =
-            crate::context::ProjectContext::open_project_with_state(&project, &state).unwrap();
-        assert_eq!(context.imported().count(), 1);
-    }
-
-    #[test]
-    fn preparing_an_update_sweeps_scratch_from_earlier_runs() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-        clone_as_checkout(&url, &root, "shared").unwrap();
-
-        let scratch = root.join(SCRATCH_DIR);
-        for orphan in [
-            "shared.update-111",
-            "shared.replaced-222",
-            "other.update-333",
+    fn a_checkout_name_never_reaches_git_as_an_option() {
+        assert!(is_safe_checkout_name("company-rules"));
+        assert!(is_safe_checkout_name("shared_2"));
+        for bad in [
+            "-shared",
+            "",
+            "bad name",
+            "bad/name",
+            "bad\\name",
+            ".",
+            "..",
         ] {
-            fs::create_dir_all(scratch.join(orphan).join("skill")).unwrap();
+            assert!(!is_safe_checkout_name(bad), "{bad:?}");
         }
-        fs::write(repo.join("skill/one.md"), "new line\n").unwrap();
-        commit_all(&repo, "two");
-
-        let prepared = prepare_update(&root, "shared", &url, "main").unwrap();
-        let PreparedUpdate::Ready(update) = prepared else {
-            panic!("expected a Ready update");
-        };
-
-        assert!(!scratch.join("shared.update-111").exists(), "swept");
-        assert!(!scratch.join("shared.replaced-222").exists(), "swept");
-        assert!(
-            scratch.join("other.update-333").exists(),
-            "another name's scratch is untouched"
-        );
-        assert!(
-            scratch
-                .join(format!("shared.update-{}", std::process::id()))
-                .is_dir(),
-            "the fresh candidate lives under scratch"
-        );
-        drop(update);
     }
 
     #[test]
-    fn leading_dash_checkout_names_are_refused_everywhere() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let url = book_repo(&repo);
-        let root = tmp.path().join("store");
-
-        let err = clone_as_checkout(&url, &root, "-shared").unwrap_err();
-        assert!(err.to_string().contains("must not start with `-`"), "{err}");
-        assert!(!root.join("-shared").exists(), "nothing created");
-
-        let err = remove_checkout(&root, "-shared").unwrap_err();
-        assert!(err.to_string().contains("must not start with `-`"), "{err}");
-
-        // Refused before any network round-trip.
-        let err = prepare_update(&root, "-shared", &url, "main").unwrap_err();
-        assert!(err.to_string().contains("must not start with `-`"), "{err}");
-    }
-
-    #[test]
-    fn update_following_an_annotated_tag_pins_its_peeled_commit() {
+    fn an_annotated_tag_resolves_to_the_commit_it_points_at() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         let url = book_repo(&repo);
@@ -2143,14 +935,6 @@ mod tests {
 
         // The tag object's sha differs from the commit it points at; a pin
         // must record the commit, or HEAD never equals it.
-        let resolved = resolve_remote_commit(&url, "v1").unwrap();
-        assert_eq!(resolved, first);
-
-        let root = tmp.path().join("store");
-        clone_as_checkout_at(&url, &root, "shared", &resolved).unwrap();
-        match prepare_update(&root, "shared", &url, "v1").unwrap() {
-            PreparedUpdate::UpToDate(plan) => assert_eq!(plan.to_commit, first),
-            PreparedUpdate::Ready(_) => panic!("a peeled tag pin converges to UpToDate"),
-        }
+        assert_eq!(resolve_remote_commit(&url, "v1").unwrap(), first);
     }
 }

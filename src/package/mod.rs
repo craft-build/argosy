@@ -3,6 +3,8 @@
 //! [`package`] excludes `memory/` unconditionally and `.argosy/` only under
 //! [`PackageOptions::include_index`].
 
+use std::path::Path;
+
 mod archive;
 mod import;
 mod payload;
@@ -16,6 +18,16 @@ pub use payload::pack_files;
 
 /// The integrity sidecar every package emits.
 pub const INTEGRITY_FILENAME: &str = "argosy-integrity.txt";
+
+/// Whether the integrity sidecar is present in `argosy_root` as a regular
+/// file.
+///
+/// Symlinks count as absent: a symlinked sidecar is in attacker-reachable
+/// space and must never be followed.
+pub(crate) fn sidecar_is_regular_file(argosy_root: &Path) -> bool {
+    std::fs::symlink_metadata(argosy_root.join(INTEGRITY_FILENAME))
+        .is_ok_and(|meta| meta.file_type().is_file())
+}
 
 /// How [`package`] materializes the distributable bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -197,7 +197,7 @@ fn invalid_params(err: serde_json::Error) -> CallToolResult {
     ))])
 }
 
-// Handlers block by nature (argosy walks, SQLite, model inference), so
+// Handlers block by nature (argosy walks, file reads, model inference), so
 // they must not sit on an async runtime worker; `blocking_lock` keeps
 // requests serialized. Actionable failures are tool-level (`isError`),
 // never protocol errors.

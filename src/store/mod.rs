@@ -35,6 +35,7 @@
 //! [`ProjectEngine`] sits on top: one project's snapshot and loaded segments,
 //! with the refresh, build, search and status paths its callers use.
 
+pub mod cleanup;
 mod codec;
 mod digest;
 mod engine;

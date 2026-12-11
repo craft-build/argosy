@@ -306,7 +306,7 @@ Independent of the specific database, an index **MUST** support:
 
 ### 7.4.1 Lexical and Hybrid Search (informative)
 
-This document requires similarity search (`IDX-7`); it does not forbid augmenting it. The reference implementation's search is hybrid: a lexical BM25 leg (FTS5 over the same chunked passages) runs beside the vector leg, both honoring the same filter contract (`IDX-8`, `IDX-9`), and the rankings are fused by reciprocal rank fusion. Rank-based fusion keeps the requirements intact — results remain ranked by retrieval relevance (`QRY-7`) and the fused score remains a ranking, not a similarity — while making exact identifiers and rule IDs first-class queries. A zero-model mode (BM25 without any embedding model) satisfies `IDX-6` by recording the zero-model provider's identity like any other, so `IDX-5`/`IDX-12` mismatch detection still governs switching modes.
+This document requires similarity search (`IDX-7`); it does not forbid augmenting it. The reference implementation's search is hybrid: a lexical BM25 leg with FTS5's formula and tokenizer, over the same chunked passages, runs beside the vector leg, both honoring the same filter contract (`IDX-8`, `IDX-9`), and the rankings are fused by reciprocal rank fusion. Rank-based fusion keeps the requirements intact — results remain ranked by retrieval relevance (`QRY-7`) and the fused score remains a ranking, not a similarity — while making exact identifiers and rule IDs first-class queries. A zero-model mode (BM25 without any embedding model) satisfies `IDX-6` by recording the zero-model provider's identity like any other, so `IDX-5`/`IDX-12` mismatch detection still governs switching modes.
 
 ### 7.5 Rebuild and Staleness
 

@@ -28,11 +28,11 @@ use snafu::{ResultExt, ensure};
 use crate::bundle::Argosy;
 use crate::error::{Error, IoSnafu, NotAnArgosySnafu, Result, ValidationSnafu};
 use crate::lockfile::{LockEntry, Lockfile};
-use crate::package::{pack_files, validate_integrity};
+use crate::package::{pack_files, sidecar_is_regular_file, validate_integrity};
 use crate::pull::{
     ChangeCounts, LOCAL_ARGOSY_NAME, REVIEW_NAMESPACES, UpdatePlan, checkout_head_commit,
     checkout_remote, clone_url_to, default_remote_branch, ensure_valid_commit_id, git_in_dir,
-    is_safe_checkout_name, normalize_diff_paths, resolve_remote_commit, sidecar_is_regular_file,
+    is_safe_checkout_name, normalize_diff_paths, resolve_remote_commit,
 };
 
 use super::error::StoreError;

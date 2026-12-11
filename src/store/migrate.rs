@@ -39,18 +39,29 @@ use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
 use crate::lockfile::{LockEntry, Lockfile};
-use crate::package::{pack_files, validate_integrity};
-use crate::pull::{
-    LOCAL_ARGOSY_NAME, checkout_head_commit, checkout_remote, sidecar_is_regular_file,
-    verify_import_integrity,
-};
+use crate::package::{pack_files, sidecar_is_regular_file, validate_integrity};
+use crate::pull::{LOCAL_ARGOSY_NAME, checkout_head_commit, checkout_remote};
 
 use super::error::{StoreError, io_at};
 use super::imports::{Scope, checkpoint, warn_lockfile, write_lockfile};
 use super::{Digest, Edit, Expect, Import, Integrity, Local, Manifest, Pack, PackFile, Pin, Store};
 
 /// What the old local bundle directory is renamed to: `default.<this>`.
-const PRE_STORE: &str = "pre-store";
+pub(crate) const PRE_STORE: &str = "pre-store";
+
+/// The file an earlier argosy wrote beside every checkout it pulled,
+/// `<name>.import-integrity`: the SHA-256 of the sidecar it had verified.
+const STAMP_SUFFIX: &str = ".import-integrity";
+
+/// What that file said of a book that shipped no sidecar.
+const STAMP_NO_SIDECAR: &str = "absent";
+
+/// Whether `name` is the old local bundle directory renamed aside, once or
+/// with a counter: `default.pre-store`, `default.pre-store.1`, ...
+pub(crate) fn is_pre_store_name(name: &str) -> bool {
+    name == format!("{LOCAL_ARGOSY_NAME}.{PRE_STORE}")
+        || name.starts_with(&format!("{LOCAL_ARGOSY_NAME}.{PRE_STORE}."))
+}
 
 /// What an open brought over from before the store, and what it had to say.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -110,12 +121,12 @@ impl Migration {
         match &self.local {
             Some(OldLocal::Adopted(aside)) => notes.push(format!(
                 "brought this project's local bundle into the store; the old directory is \
-                 kept at `{}`",
+                 kept at `{}`, and `argosy cleanup` deletes it once nothing needs it",
                 aside.display()
             )),
             Some(OldLocal::Redundant(aside)) => notes.push(format!(
                 "the store already held this project's local bundle; the old directory beside \
-                 it was moved to `{}`",
+                 it was moved to `{}`, and `argosy cleanup` deletes it once nothing needs it",
                 aside.display()
             )),
             None => {}
@@ -373,6 +384,55 @@ fn staged(dir: &Path, from: Option<&Path>, files: &[PackFile]) -> super::error::
     Ok(id)
 }
 
+/// Whether the old checkout at `path` is as its pull left it. Argosy writes
+/// no stamps any more, since a pack's id does the job, but one from before
+/// the store is judged by the stamp beside it: a sidecar rewritten since the
+/// pull, one that appeared on a book pulled without one, or one that went
+/// missing are all refused. A checkout without a stamp follows the standing
+/// rule: a present sidecar is verified, an absent one was never packaged.
+fn verified_as_pulled(path: &Path) -> std::result::Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "checkout".to_string());
+    let stamp = path.with_file_name(format!("{name}{STAMP_SUFFIX}"));
+    let stamp = fs::read_to_string(stamp)
+        .ok()
+        .map(|text| text.trim().to_string());
+    let sidecar = path.join(crate::package::INTEGRITY_FILENAME);
+    match (stamp.as_deref(), sidecar_is_regular_file(path)) {
+        (None, false) => Ok(()),
+        (None, true) => validate_integrity(path)
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}")),
+        (Some(STAMP_NO_SIDECAR), false) => Ok(()),
+        (Some(STAMP_NO_SIDECAR), true) => Err(
+            "an integrity sidecar appeared after it was pulled (the book was pulled without \
+             one)"
+                .to_string(),
+        ),
+        (Some(expected), true) => {
+            let bytes = fs::read(&sidecar)
+                .map_err(|error| format!("its integrity sidecar cannot be read: {error}"))?;
+            if crate::hash::sha256_hex(&bytes) != expected {
+                return Err(
+                    "the integrity sidecar changed since it was pulled (rewritten or \
+                     re-committed upstream)"
+                        .to_string(),
+                );
+            }
+            validate_integrity(path)
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"))
+        }
+        (Some(_), false) => Err(
+            "the integrity sidecar is missing, though it was verified when the book was \
+             pulled"
+                .to_string(),
+        ),
+    }
+}
+
 /// Reads the checkout at `path` as a pull accepts one and stages its pack:
 /// its integrity check must pass, and its pin comes from `entry`, or from its
 /// own git remote and HEAD when the old lockfile has no entry for it.
@@ -384,8 +444,7 @@ fn stage_checkout(
     entry: Option<&LockEntry>,
     warnings: &mut Vec<String>,
 ) -> std::result::Result<Import, String> {
-    verify_import_integrity(path)
-        .map_err(|reason| format!("fails its integrity check ({reason})"))?;
+    verified_as_pulled(path).map_err(|reason| format!("fails its integrity check ({reason})"))?;
     let files = pack_files(path).map_err(|error| format!("could not be read ({error:#})"))?;
     let integrity = if sidecar_is_regular_file(path) {
         validate_integrity(path)
@@ -455,10 +514,7 @@ fn checkouts(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with('.')
-            || name == LOCAL_ARGOSY_NAME
-            || name.starts_with(&format!("{LOCAL_ARGOSY_NAME}.{PRE_STORE}"))
-        {
+        if name.starts_with('.') || name == LOCAL_ARGOSY_NAME || is_pre_store_name(&name) {
             continue;
         }
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {

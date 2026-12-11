@@ -65,13 +65,6 @@ pub fn package(source: &Argosy, dest: &Path, options: &PackageOptions) -> Result
 
     // The memory/ exclusion is unconditional; the probe only makes it visible in the report.
     let memory_excluded = files.kind(Path::new(MEMORY_DIR)).is_some();
-    #[cfg(feature = "default-index")]
-    if options.include_index
-        && let Some(root) = files.root()
-    {
-        crate::index::sqlite::checkpoint_wal(&root.join(INDEX_DIR).join("index.db"))?;
-    }
-
     let payload = collect_payload(files, options.include_index)?;
     let integrity = integrity_text(&payload);
 

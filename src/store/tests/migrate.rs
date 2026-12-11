@@ -212,11 +212,46 @@ fn head(dir: &Path) -> String {
 }
 
 /// Clones `url` into `root` as the checkout `name`, as the old `argosy pull`
-/// did, and returns the commit it sits on.
+/// left it: the clone, and the stamp beside it. Returns the commit it sits on.
 fn checkout(root: &Path, url: &str, name: &str) -> String {
     fs::create_dir_all(root).unwrap();
-    pull::clone_as_checkout(url, root, name).unwrap();
-    head(&root.join(name))
+    let dest = root.join(name);
+    pull::clone_url_to(url, &dest).unwrap();
+    stamp(&dest);
+    head(&dest)
+}
+
+/// Writes the file the old `argosy pull` left beside a checkout it accepted:
+/// the SHA-256 of its sidecar, or `absent` when it shipped none.
+fn stamp(checkout: &Path) {
+    let sidecar = checkout.join(crate::package::INTEGRITY_FILENAME);
+    let body = match fs::read(&sidecar) {
+        Ok(bytes) => crate::hash::sha256_hex(&bytes),
+        Err(_) => "absent".to_string(),
+    };
+    let name = checkout.file_name().unwrap().to_string_lossy();
+    fs::write(
+        checkout.with_file_name(format!("{name}.import-integrity")),
+        body,
+    )
+    .unwrap();
+}
+
+/// Gives `dir` a sidecar that matches its contents as they are now, as a
+/// book re-committed after a tamper would carry.
+fn reseal(dir: &Path) {
+    let out = tempfile::tempdir().unwrap();
+    crate::package::package(
+        &Argosy::open(dir).unwrap(),
+        out.path(),
+        &PackageOptions::default(),
+    )
+    .unwrap();
+    fs::copy(
+        out.path().join(crate::package::INTEGRITY_FILENAME),
+        dir.join(crate::package::INTEGRITY_FILENAME),
+    )
+    .unwrap();
 }
 
 impl Old {
@@ -404,6 +439,67 @@ fn a_damaged_checkout_is_reported_and_left_where_it_is() {
     assert!(old.slot.join("sealed/argosy.md").is_file());
     // Reported again on the next open: nothing resolved it.
     assert!(old.open().migration().warnings.len() == 1);
+}
+
+/// A checkout from before the store is judged by the stamp the old `argosy
+/// pull` left beside it, not by its sidecar alone: a sidecar rewritten to
+/// match tampered content, one that appeared on a book pulled without one,
+/// and one that went missing all leave their checkout where it is.
+#[test]
+fn a_checkout_changed_since_its_pull_is_reported_and_left_where_it_is() {
+    let old = Old::with_local(SLUG_NAME, &[("memory/gotchas.md", MEMORY)]);
+    let (_sound, url) = book("rules");
+    let commit = old.checkout(&url, "rules"); // stamped `absent`
+    pin(&old.slot, "rules", entry(&url, &commit));
+    let source = make_argosy("sealed", &[("skill/one.md", SKILL)]);
+    let sealed = tempfile::tempdir().unwrap();
+    crate::package::package(
+        &Argosy::open(source.path()).unwrap(),
+        sealed.path(),
+        &PackageOptions::default(),
+    )
+    .unwrap();
+    git(sealed.path(), &["init", "--quiet", "-b", "main"]);
+    commit_all(sealed.path(), "one");
+    let sealed_url = sealed.path().to_str().unwrap().to_string();
+    let sealed_commit = old.checkout(&sealed_url, "rewritten");
+    pin(&old.slot, "rewritten", entry(&sealed_url, &sealed_commit));
+    let stripped_commit = old.checkout(&sealed_url, "stripped");
+    pin(&old.slot, "stripped", entry(&sealed_url, &stripped_commit));
+    // Pulled without a sidecar, from the hand-rolled book.
+    let bare_commit = old.checkout(&url, "bare");
+    pin(&old.slot, "bare", entry(&url, &bare_commit));
+    let sidecar = fs::read(old.slot.join("rewritten/argosy-integrity.txt")).unwrap();
+
+    // Self-consistent, but not what was pulled.
+    fs::write(old.slot.join("rewritten/skill/one.md"), "Injected.\n").unwrap();
+    reseal(&old.slot.join("rewritten"));
+    // Pulled without one; one is here now.
+    fs::write(old.slot.join("bare/argosy-integrity.txt"), &sidecar).unwrap();
+    // Pulled with one; it is gone now.
+    fs::remove_file(old.slot.join("stripped/argosy-integrity.txt")).unwrap();
+
+    let project = old.open();
+    let migration = project.migration();
+    assert_eq!(migration.imports, ["rules"]);
+    for (name, why) in [
+        ("rewritten", "changed since it was pulled"),
+        ("bare", "appeared after it was pulled"),
+        ("stripped", "is missing, though it was verified"),
+    ] {
+        let warning = migration
+            .warnings
+            .iter()
+            .find(|warning| warning.contains(&format!("`{name}`")))
+            .unwrap_or_else(|| panic!("`{name}` is not reported: {:?}", migration.warnings));
+        assert!(warning.contains(why), "`{name}`: {warning}");
+        assert!(warning.contains("left where it is"), "`{name}`: {warning}");
+        assert!(!old.manifest().imports.contains_key(name));
+        assert!(old.slot.join(name).join("argosy.md").is_file());
+    }
+    // Only the sound one is listed, by the manifest and by the lockfile.
+    let names: Vec<String> = old.manifest().imports.keys().cloned().collect();
+    assert_eq!(names, ["rules"]);
 }
 
 #[test]

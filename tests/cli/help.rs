@@ -20,6 +20,7 @@ fn help_documents_import_export_and_history() {
         ("import", &["--overwrite", "refused"][..]),
         ("export", &["--version", "must not exist"][..]),
         ("history", &["kept versions"][..]),
+        ("cleanup", &["default.pre-store", "index.db", "--yes"][..]),
     ] {
         for word in words {
             argosy_bin()

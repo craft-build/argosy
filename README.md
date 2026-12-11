@@ -25,7 +25,7 @@ default `~/.local/state/argosy`), in one **store** per machine:
 ├── README.md                 generated global catalog (argosy catalog --write)
 ├── projects/<slug>/          one slot per project, keyed by its root path
 │   ├── .project-root         the slot's canonical project root (sidecar)
-│   └── default.pre-store     the local bundle as an earlier argosy kept it (after upgrading)
+│   └── default.pre-store     the local bundle as an earlier argosy kept it (argosy cleanup deletes it)
 └── store/
     ├── shared/               every pulled bundle, stored once whoever imports it
     │   ├── packs/            content: one immutable, digest-checked pack per bundle version
@@ -375,6 +375,7 @@ resolved configuration and `argosy config --json` prints it as JSON.
 | `argosy import <dir>` | Load a bundle directory's files into this project's local bundle: added where absent, skipped where identical, refused where they differ unless `--overwrite`. Nothing is deleted. |
 | `argosy export <name> <dir>` | Write an installed bundle out as files: the local bundle by its manifest name, an import by its name. `--version <digest>` writes a kept older version of the local bundle. The directory must not exist. |
 | `argosy history` | List the kept versions of this project's local bundle and what each changed (the newest 3, plus the last of each day for 14 days). |
+| `argosy cleanup` | List what earlier versions left under the state dir and nothing reads any more — the `default.pre-store` directories the migration renamed aside and the SQLite `index.db` files — and delete it once you say so (`--yes` skips the question; with no terminal to ask and no `--yes`, nothing is deleted). |
 | `argosy validate [path]` | Structural + namespace-contract validation with requirement IDs (`--namespace` scopes one namespace). Without a path: this project's local bundle in the store. |
 | `argosy pull <url> <name>` | `git clone` an external argosy into the store and list it among this project's imports (`--global` for every project), recording its pin in the manifest and `argosy.lock`; a pinned import whose pack is missing is fetched again at its pinned commit, not at whatever the remote serves now. Vectors are built at the end, so the first session does not wait. |
 | `argosy update <name>` | Move one import's pin to what its tracked ref resolves to now — after showing the `skill/`/`styleguide/` diff and re-verifying integrity (`--dry-run` previews, `--yes` applies unattended, `--reference` follows another branch or tag). |
@@ -457,6 +458,10 @@ Going back means exporting the local bundle and restoring it to the old
 location: `argosy export <name> <dir>`, then move `<dir>` to
 `<state>/projects/<slug>/default` (removing the `default.pre-store`
 directory first).
+
+Once nothing needs them, `argosy cleanup` lists the `default.pre-store`
+directories and the old SQLite `index.db` files under the state dir and
+deletes them on a yes.
 
 ## Embedding backends
 

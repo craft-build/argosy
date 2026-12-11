@@ -19,8 +19,6 @@ pub use eval::{EvalDataset, EvalQuery, EvalReport, QueryScore, ThresholdCheck, T
 
 #[cfg(feature = "default-index")]
 pub mod animist;
-#[cfg(feature = "default-index")]
-pub mod sqlite;
 
 /// Produces embedding vectors for texts.
 pub trait EmbeddingProvider {
@@ -729,8 +727,7 @@ impl<P: EmbeddingProvider, S: VectorStore> Index<P, S> {
         if let Some(reason) = self.dimension_guard_reason(vector.len()) {
             return IndexSnafu { reason }.fail();
         }
-        // Cheap to over-fetch: vec0 already brute-forces every row and the
-        // FTS5 leg has one LIMIT.
+        // Cheap to over-fetch: both legs rank everything they match.
         let fetch = hybrid_fetch_k(query.k);
         let vector_hits = self.store.search(&vector, fetch, &query.filter)?;
         let lexical_hits = self

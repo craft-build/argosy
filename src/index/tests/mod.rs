@@ -1,5 +1,5 @@
 //! Test doubles and fixtures for the index: `MockEmbedder` and `MemStore` prove the
-//! provider/store traits with no model and no SQLite. `pub(crate)` so other tests reuse them.
+//! provider/store traits with no model. `pub(crate)` so other tests reuse them.
 
 mod chunk;
 mod eval;
@@ -127,7 +127,7 @@ impl EmbeddingProvider for MockEmbedder {
 
 /// HashMap-backed store with brute-force cosine search.
 ///
-/// Implements the filter-then-truncate contract the sqlite backend must match.
+/// Implements the filter-then-truncate contract every store must keep.
 pub(crate) struct MemStore {
     model_id: Option<String>,
     dimensions: Option<usize>,
@@ -165,7 +165,7 @@ impl VectorStore for MemStore {
                 self.dimensions = Some(unit.vector.len());
             }
         }
-        // Replace each concept's units wholesale, like the sqlite store.
+        // Replace each concept's units wholesale.
         let replaced: std::collections::HashSet<&QualifiedConceptId> =
             units.iter().map(|u| &u.concept).collect();
         self.units.retain(|(qid, _), _| !replaced.contains(qid));

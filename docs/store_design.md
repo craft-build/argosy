@@ -205,7 +205,7 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 | Included | Not included yet |
 |---|---|
 | Packs, index segments, manifests | Partial-fetch tools (the next PR) |
-| Scopes, locks, shared storage, cleanup | Removing SQLite and the old checkout code (one release after the cutover) |
+| Scopes, locks, shared storage, cleanup | |
 | Local edits with conflict detection and history: `StoredArgosy`, `history`, `read_version` | |
 | Vector reuse, batched embedding with a resumable journal, `export`, `import`, sidecar comparison | |
 | BM25 and vector search over segments, with SQLite's rankings | |
@@ -213,23 +213,24 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 | Pull, update, remove and sync into the store (`store::imports`), with `argosy.lock` written back from the manifest | |
 | The migration: a project's old `default` directory and checkouts, and the old global checkouts, copied, verified against the originals, listed in one commit and renamed aside | |
 | The CLI and the MCP server on the engine: `index *`, `mcp`, `catalog` from manifests, `init` into the store | |
+| SQLite removed: its results are a fixture under `tests/fixtures/search/`, and `argosy cleanup` deletes what it and the old layout left | |
 
 **Tested in CI on Linux, macOS and Windows:**
 - The store tests run on all three, including a run that kills writer and indexer processes at random while readers check every pack and index.
 - Flipping any single bit of a pack or index file is detected, and so is a torn or altered journal record.
-- The tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point, and both legs give SQLite's hits, scores and order on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`.
-- The engine's reconcile and search scenarios run on all three, including two processes that open a new project together and embed each passage once. Its search gives the fusion of the two legs over the same corpora, and its hit mapping and depth are checked against SQLite's end to end: vec0's float noise can split an exact tie that the store keeps, so the fused comparison scores SQLite's legs as the store scores them.
+- Both legs give what SQLite gave on three corpora (the eval corpus, a project with rule imports, and one with accents, CJK, emoji, identifiers and scripts whose marks split a term into a phrase), over every query, every filter and five values of `k`: each leg's whole ranking as a digest, its top ten with scores, and its size under every filter, recorded from SQLite before it was removed (`tests/fixtures/search/`). The tokenizer's vocabulary is recorded the same way, for every BMP code point.
+- The engine's reconcile and search scenarios run on all three, including two processes that open a new project together and embed each passage once. Against the recordings, every search is the fusion of exactly its two legs, a small `k` is a prefix of the whole ranking, and a filter leaves hits out without reordering or rescoring the rest. A filtered search over 5,000 passages ranks every match, where SQLite's vector leg capped `k` at 4,096.
 - An edit through `StoredArgosy` is visible to a second process's already-open engine on its next search, and 60 edits of one note leave the store within the retention rule: the current pack, the kept previous ones, at most two segments per pack, and no journal of a finished build.
 - The migration, against the layout an earlier argosy leaves: an empty project, a local bundle of memory only, checkouts with and without pins, a damaged checkout, a `default` an older argosy writes into again, and globals. A child process is stopped after the local pack is written, before the manifest commit, before the rename and before the lockfile: each time the old layout is intact or the store is complete, never a mix, and the next open finishes the move. Up to four processes migrate one project at once, and exporting the result gives a byte-identical copy of the original files.
 - The `pull.rs` and `tests/cli/imports.rs` scenarios run against the store: a verified sidecar, a refused tampered one, a pin that wins over the remote's head, a force-pushed pin, the update's counts and review diff, a pin that moved under a prepared update, carried pins, drift, a pack that went missing and one that was tampered with. An update is stopped at each step in turn (after the clone, after the clone is read, after the pack is written, after the manifest is committed, after the lockfile) and the store holds the old version or the new one every time; updaters and a sync are also killed at random while a reader checks the same.
 
 **Not tested:**
 - **Power loss.** The code flushes in the right order, but tests only kill processes.
-- **Large stores.** Only the prototype numbers above exist; a timing gate against SQLite at 1,000 and 5,000 passages runs on demand.
+- **Large stores.** Only the prototype numbers above exist; the timing gate against SQLite at 1,000 and 5,000 passages went with SQLite, and nothing replaced it.
 
 ## Remaining risks
 
-- The tokenizer and BM25 match today's FTS5 ranking: a differential test runs the same corpora through SQLite and the segments and gets the same hits, scores and order, and a sweep shows the tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point. The tables come from SQLite 3.54.1; a newer SQLite with new Unicode tables would need the tables retranscribed to stay equal.
+- The tokenizer and BM25 match FTS5's ranking as SQLite 3.54.1 computed it: before SQLite was removed, a differential test ran the same corpora through both and got the same hits, scores and order, and a sweep showed the tokenizer's vocabulary equals `fts5vocab`'s for every BMP code point; both are recordings now. A newer SQLite with new Unicode tables would need the tables retranscribed to stay equal to it.
 - Each local edit rewrites that project's pack and index. Measured on a 1,000-passage local argosy (release build, mock model, three runs): the commit takes a median of 21 ms (p90 22 ms) and the commit plus the indexing its own call does a median of 66-67 ms (p90 70 ms), against the plan's gate of about 200 ms. A first full build of those 1,000 passages takes 165-190 ms. Of the 45 ms of indexing, some is spent twice: each edit builds a lexical-only segment and then the vectors one, and both chunk the bundle's passages and rebuild its word postings. Letting the vectors build reuse the lexical-only segment's postings is the next cheap step; splitting the local bundle's index, which the segment format allows, is the one after that. Both wait for an argosy that needs them.
 - The engine checks each imported pack against its own file table when it first loads it, once per process, so a tampered import is excluded before a segment built for it is served. That is one hash pass over the imports' content at open, which a checkout's integrity check cost at every open before; a bundle that stays loaded is not checked again, and the local bundle is not checked here at all, since each of its writes reads back the whole pack.
 - Network drives are not supported, because their locks and renames are unreliable.
@@ -242,4 +243,4 @@ The prototype used synthetic data only, so ranking quality on real bundles is st
 3. **Search.** Vector scan and BM25, run beside SQLite on the retrieval evals. *Gate: recall and MRR no worse.*
 4. **Switch writes over.** `pull`, `update` and MCP writes go to the store, with a one-time import of existing argosies that leaves the old files in place. Ship export and import here. *Gate: a second project makes zero embedding calls.*
 5. **Partial fetch tools.** Passage, expand, section and outline.
-6. **Remove SQLite and the old files**, one release later.
+6. **Remove SQLite and the old files**, one release later. Done: `argosy cleanup` lists and deletes them.

@@ -386,6 +386,85 @@ fn a_project_from_before_the_store_is_brought_over_by_its_first_command() {
         .stderr(predicate::str::is_empty());
 }
 
+/// `argosy cleanup` lists the `default.pre-store` directory and the
+/// `index.db` a migration leaves, deletes nothing without a yes, and deletes
+/// exactly those with `--yes`; the store itself is untouched.
+#[test]
+fn cleanup_lists_what_earlier_versions_left_and_deletes_it_only_once_told_to() {
+    let scratch = TempDir::new().unwrap();
+    let (project, xdg) = bare_project(&scratch);
+    let slot = old_layout(&xdg, &project, &[]);
+    fs::write(slot.join("index.db-wal"), "wal").unwrap();
+    argosy_bin()
+        .args(["validate"])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success();
+    fs::write(slot.join("notes.txt"), "not argosy's").unwrap();
+
+    // Listed, and nothing deleted: stdin is not a terminal here.
+    let listed = slot.join("default.pre-store").display().to_string();
+    argosy_bin()
+        .args(["cleanup"])
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&listed))
+        .stdout(predicate::str::contains("index.db"))
+        .stdout(predicate::str::contains("2 thing(s)"))
+        .stderr(predicate::str::contains(
+            "nothing was deleted: run again with `--yes` to delete these",
+        ));
+    assert!(slot.join("default.pre-store/argosy.md").is_file());
+    assert!(slot.join("index.db").is_file());
+
+    // JSON names each one.
+    let output = argosy_bin()
+        .args(["--json", "cleanup"])
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let leftovers = json["leftovers"].as_array().unwrap();
+    assert_eq!(leftovers.len(), 2);
+    assert_eq!(leftovers[0]["kind"], "old-local-bundle");
+    assert_eq!(leftovers[1]["kind"], "old-index");
+    assert_eq!(json["deleted"].as_array().unwrap().len(), 0);
+    assert!(slot.join("index.db").is_file());
+
+    // Told to: both go, the write-ahead log with the index, and nothing else.
+    argosy_bin()
+        .args(["cleanup", "--yes"])
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("deleted 2 thing(s)"));
+    assert!(!slot.join("default.pre-store").exists());
+    assert!(!slot.join("index.db").exists());
+    assert!(!slot.join("index.db-wal").exists());
+    assert!(slot.join(".project-root").is_file());
+    assert!(slot.join("notes.txt").is_file());
+
+    // Nothing left, and the store still serves the project.
+    argosy_bin()
+        .args(["cleanup"])
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to clean up"));
+    argosy_bin()
+        .args(["validate"])
+        .current_dir(&project)
+        .env("XDG_STATE_HOME", &xdg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("OK: acme-billing 0.3.1"));
+}
+
 #[test]
 fn what_an_older_argosy_writes_into_default_again_is_merged_or_reported() {
     let scratch = TempDir::new().unwrap();

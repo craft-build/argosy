@@ -13,6 +13,7 @@ use super::*;
 #[cfg(feature = "default-index")]
 mod search;
 
+mod cleanup;
 mod edits;
 mod engine;
 mod engine_search;
