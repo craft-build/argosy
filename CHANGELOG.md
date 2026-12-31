@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1](https://github.com/craft-build/argosy/compare/v0.10.0...v0.10.1) - 2026-12-31
+
+### Other
+
+- *(deps)* update dependencies
+
 ## [0.10.0](https://github.com/craft-build/argosy/compare/v0.9.3...v0.10.0) - 2026-12-11
 
 ### Added
